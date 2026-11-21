@@ -7075,12 +7075,21 @@ export default function Page() {
                                           `Upgrade ${c.key}:${sideNote}${feeNote}`,
                                           c.image ?? undefined,
                                         )?.trim();
-                                        if (image && badImage(image)) return;
-                                        if (image && image !== c.image)
-                                          fleetAction(f.launchId, c.dseq, "upgrade", {
-                                            image,
-                                            components: [c.key],
-                                          });
+                                        if (!image || badImage(image)) return;
+                                        // the same image again is how a setting changed in the
+                                        // spec (image uploads, say) reaches a running component:
+                                        // the upgrade refreshes its env from the spec
+                                        if (
+                                          image === c.image &&
+                                          !window.confirm(
+                                            `${c.key} already runs ${image}. Re-apply it anyway? It restarts and picks up its current settings from the spec.`,
+                                          )
+                                        )
+                                          return;
+                                        fleetAction(f.launchId, c.dseq, "upgrade", {
+                                          image,
+                                          components: [c.key],
+                                        });
                                       }}
                                     >
                                       upgrade…
