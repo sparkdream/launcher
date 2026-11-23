@@ -1071,6 +1071,25 @@ Three opt-in pieces turn an incident into a fix nobody has to start:
   `lease-not-active` (tmkms keeps its own watermark, so it needs no proof);
   headscale only with a verified mesh backup. Alerts go out when it starts, when
   it needs a signature it may not make, and when it gives up.
+  An incident that starts with a restart or a force redeploy and stays
+  down climbs `RECOVERY_LADDER`, one rung per pass once the last try had
+  its grace period (5 min after a restart, 10 min after an op, and no op
+  running): restart, force redeploy, a new deployment on the same provider
+  (a relaunch with `stayOn`: that provider's bid is leased ahead of the
+  policy's pick, and the policy places the component only when it does not
+  bid), and last a move to another provider. The move comes last because
+  placement is the operator's choice. The two relaunch rungs run only when
+  the provider no longer reports the container running, never after an op
+  started by hand on the component, and for a mesh member only while
+  headscale is not down (it mints the join key). The rungs of one
+  incident do not count against the daily limit; the ladder bounds them.
+  The chain's only validator is not relaunched from a backup more than
+  `STALE_BACKUP_BLOCKS` behind the head: a node that is the sole validator
+  does not fast-sync, it takes missing blocks about one a minute. A
+  `data-backup` op (`before: <key>`) copies a sentry first, once per
+  outage (the chain is stopped, so the sentry holds the head), and the
+  relaunch follows on a later pass. A relaunch by hand warns of the same
+  and offers the backup.
 - **Unattended signing** (System panel, per wallet; see the signing model):
   after a drive parks on a signature, `signUnattended` signs it when the
   rules allow, and the monitor retries parked auto ops each pass (so a

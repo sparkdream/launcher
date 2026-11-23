@@ -77,11 +77,51 @@ export const SWITCH_EVERY_MS = 15 * 60_000;
 
 /** Minutes an automatic op's step waits after each network failure before it is re-run (the last one repeats). */
 const AUTO_RETRY_DELAYS_MIN = [1, 2, 5, 10];
+/**
+ * Errors of an automatic op's step that are re-run without anyone asking: a
+ * broken connection, a container its provider could not reach into, and a
+ * health check at the end of an op (what it looks at may yet come up).
+ */
+const RETRIED_ALONE = {
+  test: (error: string) => isNetworkError(error) || TRANSIENT_SHELL_ERROR.test(error) || /health check failed/.test(error),
+};
+
 /** Automatic re-runs of one step before it is left for the user: about three hours. */
 export const AUTO_RETRY_LIMIT = 20;
 
 /** How long an automatic restart gets to bring a component back before its container is re-created. */
 export const RESTART_GRACE_MS = 5 * 60_000;
+
+/**
+ * How long an automatic op (a re-created container, a fresh deployment) gets
+ * to bring a component back, counted from the op's start and only once no op
+ * is running, before the next thing is tried: an image pull and a node's
+ * boot both fit in it.
+ */
+export const REDEPLOY_GRACE_MS = 10 * 60_000;
+
+/**
+ * What auto-recovery tries on a component that stays down, in order, each
+ * only after the one before it had its time and did not bring it back: a
+ * restart, the container re-created in place, a fresh deployment on the same
+ * provider, and last a move to another provider. The move comes last because
+ * where a component runs is the operator's choice (reliability against
+ * cost), kept for as long as its provider can still run it. 2026-11-22: a
+ * machine died at a provider, and the two containers on it stayed down for
+ * good after the first two tries, which were then the only ones.
+ */
+export const RECOVERY_LADDER = ["restart", "force-redeploy", "redeploy-in-place", "relaunch"] as const;
+export type RecoveryRung = (typeof RECOVERY_LADDER)[number];
+
+/**
+ * Blocks between the latest backup and the chain's head past which the
+ * chain's only validator is not relaunched from that backup without a fresh
+ * one being taken first: it covers them at about one a minute (backupBehind),
+ * and a backup takes a few minutes.
+ */
+export const STALE_BACKUP_BLOCKS = 30;
+/** How the confirm-dialog warning about such a backup begins (the server tells it from "no backup at all" by it). */
+export const STALE_BACKUP_WARNING = "The latest chain-data backup is at height";
 
 /** Run inside the headscale container: "answers", "wedged" (running, its listener silent) or "gone". */
 export const HEADSCALE_SELF_CHECK =
@@ -299,7 +339,7 @@ import {
   type GrantInfo,
   type UnattendedSettings,
 } from "./unattended.js";
-import { isNetworkError } from "./transient.js";
+import { isNetworkError, TRANSIENT_SHELL_ERROR } from "./transient.js";
 import { UNATTENDED_MSG_TYPES, unattendedGrantMsgs, unattendedRevokeMsgs, type Msg } from "@sparkdream/akash-tx";
 import {
   alertFor,
@@ -2122,29 +2162,78 @@ export class FleetService {
         }
       }
     }
-    // a restart that did not take: re-create the container instead. Without
-    // this the incident stayed open with nothing more tried, because
+    // an automatic try that did not take: the next rung of the ladder.
+    // Without this the incident stayed open with nothing more tried, because
     // auto-recovery only ever acts when an incident opens
-    for (const incident of this.db.listIncidents(launchId, 0)) {
-      if (scope.has(incident.component) || !this.restartDidNotTake(launchId, incident)) continue;
-      await this.autoRecover(launch, incident, { escalate: true }).catch((e) => console.log(`[auto-recover] ${e}`));
+    // headscale first: the others' new deployments join the mesh through it
+    const open = [...this.db.listIncidents(launchId, 0)].sort(
+      (a, b) => Number(b.component === "headscale") - Number(a.component === "headscale"),
+    );
+    for (const incident of open) {
+      if (scope.has(incident.component) || this.escalationsOver.has(incident.id)) continue;
+      const rung = this.nextRung(launchId, incident);
+      if (!rung) continue;
+      if (rung === "over") {
+        this.escalationsOver.add(incident.id);
+        await this.notify(
+          launch,
+          incident.component,
+          `${incident.component} still down, giving up on automatic recovery`,
+          `${incident.component} is still down after everything automatic recovery can try, a move to another provider included (${incident.cause}). Over to you.`,
+        ).catch((e) => console.log(`[auto-recover] ${e}`));
+        continue;
+      }
+      await this.autoRecover(launch, incident, { escalate: rung }).catch((e) => console.log(`[auto-recover] ${e}`));
     }
     return events;
   }
 
+  /** Incidents whose ladder ended in a refusal (told once, then left to the user). */
+  private readonly escalationsOver = new Set<number>();
+
   /**
-   * The incident's automatic restart is RESTART_GRACE_MS old and nothing
-   * automatic has been tried on the component since.
+   * The rung to try next on an incident whose last automatic try has had its
+   * time, or null: nothing automatic was tried on it yet (its first action
+   * is not an escalation), the last try is still within its grace period,
+   * the component no longer reads the way the incident recorded it, or
+   * someone has worked on the component since (it is theirs now). "over"
+   * once the last rung was tried and it is still down.
    */
-  private restartDidNotTake(launchId: string, incident: IncidentRow, now = Date.now()): boolean {
-    if (incident.action !== "restart" || !incident.confirmed_at || incident.closed_at) return false;
+  private nextRung(launchId: string, incident: IncidentRow, now = Date.now()): RecoveryRung | "over" | null {
+    if (!incident.confirmed_at || incident.closed_at) return null;
+    if (incident.action !== "restart" && incident.action !== "force-redeploy") return null;
+    const since = Date.parse(incident.confirmed_at);
+    let reached = -1;
+    let last = 0;
+    let grace = 0;
+    const tried = (rung: RecoveryRung, at: number, wait: number) => {
+      if (at < since) return;
+      reached = Math.max(reached, RECOVERY_LADDER.indexOf(rung));
+      if (at > last) [last, grace] = [at, wait];
+    };
     const raw = this.db.getSetting(`auto-restarts:${launchId}:${incident.component}`);
-    const last = Math.max(0, ...(raw ? (JSON.parse(raw) as string[]) : []).map((t) => Date.parse(t)));
-    if (last < Date.parse(incident.confirmed_at) || now - last < RESTART_GRACE_MS) return false;
-    return !this.db.listFleetOps(launchId).some((o) => {
-      const p = JSON.parse(o.params_json) as { auto?: boolean; key?: string };
-      return p.auto && p.key === incident.component && Date.parse(o.created_at) >= last;
-    });
+    for (const t of raw ? (JSON.parse(raw) as string[]) : []) tried("restart", Date.parse(t), RESTART_GRACE_MS);
+    const ops = this.db.listFleetOps(launchId);
+    for (const o of ops) {
+      const p = JSON.parse(o.params_json) as { auto?: boolean; key?: string; stayOn?: string };
+      if (!p.auto || p.key !== incident.component) continue;
+      if (o.kind === "force-redeploy") tried("force-redeploy", Date.parse(o.created_at), REDEPLOY_GRACE_MS);
+      else if (o.kind === "relaunch") tried(p.stayOn ? "redeploy-in-place" : "relaunch", Date.parse(o.created_at), REDEPLOY_GRACE_MS);
+    }
+    if (reached < 0 || now - last < grace) return null;
+    // an op started by hand on the component after the last automatic try:
+    // what happens to it next is the operator's call (2026-11-18)
+    const byHand = ops.some(
+      (o) =>
+        Date.parse(o.created_at) > last &&
+        !(JSON.parse(o.params_json) as { auto?: boolean }).auto &&
+        (opComponents(o) ?? []).includes(incident.component),
+    );
+    if (byHand) return null;
+    // a component on its way back (catching up, say) is no longer the outage
+    const reading = this.db.listComponentHealth(launchId).find((h) => h.component === incident.component)?.status;
+    if (reading !== incident.status) return null;
+    return RECOVERY_LADDER[reached + 1] ?? "over";
   }
 
   /**
@@ -2259,7 +2348,7 @@ export class FleetService {
    * covers the component and it is safe to. The op it starts carries
    * auto: true, which is what lets signUnattended sign its txs.
    */
-  private async autoRecover(launch: LaunchRow, incident: IncidentRow, opts: { escalate?: boolean } = {}): Promise<void> {
+  private async autoRecover(launch: LaunchRow, incident: IncidentRow, opts: { escalate?: RecoveryRung } = {}): Promise<void> {
     const policy = this.autoRecoverPolicy(launch.id);
     const key = incident.component;
     const group: keyof AutoRecoverPolicy = key.startsWith("val-")
@@ -2270,7 +2359,9 @@ export class FleetService {
           ? "headscale"
           : "services";
     if (!policy.enabled || !policy[group]) return;
-    const action = opts.escalate ? "force-redeploy" : incident.action;
+    // a fresh deployment on the same provider is a relaunch asked to stay
+    const stayOn = opts.escalate === "redeploy-in-place";
+    const action = stayOn ? "relaunch" : (opts.escalate ?? incident.action);
     if (action !== "relaunch" && action !== "force-redeploy" && action !== "restart") return;
     const row = (this.db.listFleetComponents(launch.id) as FleetComponentRow[]).find((c) => c.key === key);
     if (!row || row.state === "closed") return;
@@ -2336,7 +2427,10 @@ export class FleetService {
       return;
     }
     this.heldForLocal.delete(heldKey);
-    if (this.db.listFleetOps(launch.id, "active").length > 0) {
+    // headscale may be recovered past automatic ops that are stopped on a
+    // failed step: they wait on the mesh, and it would wait on them
+    const ahead = key === "headscale" && this.parkedAutoOps(launch);
+    if (!ahead && this.db.listFleetOps(launch.id, "active").length > 0) {
       // an escalation is looked for on every pass anyway
       if (opts.escalate) return;
       // not now, but not never: tried again once the running op is done
@@ -2369,13 +2463,32 @@ export class FleetService {
       }
       this.heldForAkash.delete(heldKey);
     }
+    // A fresh deployment, here or elsewhere, cures a container its provider
+    // cannot run. One that runs while its service stays silent (a validator
+    // waiting for its signer, a bad setting) would be no better off anywhere
+    // else, and the move would cost its data and its place: asked again now,
+    // since the incident's own reading is from when it opened.
+    if (opts.escalate && action === "relaunch") {
+      const probe = await this.probeProvider(launch, row);
+      if (probe === "up" || probe === "public-only") {
+        this.escalationsOver.add(incident.id);
+        await this.notify(
+          launch,
+          key,
+          `${key} still down, giving up on automatic recovery`,
+          `${key} is still down after a restart and a re-created container, yet its provider reports the container running, so a new deployment would not help (${incident.cause}). Over to you.`,
+        );
+        return;
+      }
+    }
     const spec = this.spec(launch);
     const recent =
       this.db.listFleetOps(launch.id).filter((o) => {
         const p = JSON.parse(o.params_json) as { auto?: boolean; key?: string };
         return p.auto && p.key === key && Date.now() - Date.parse(o.created_at) < 86_400_000;
       }).length + this.recentAutoRestarts(launch.id, key);
-    if (recent >= AUTO_ATTEMPTS_PER_DAY) {
+    // the rungs of one incident's ladder are bounded by the ladder itself
+    if (!opts.escalate && recent >= AUTO_ATTEMPTS_PER_DAY) {
       await this.notify(
         launch,
         key,
@@ -2385,14 +2498,26 @@ export class FleetService {
       return;
     }
     if (action === "relaunch") {
+      // A new deployment of a mesh member joins through headscale, which
+      // mints its key: with headscale down too, the relaunch would close the
+      // old deployment and then stop on the key, in the way of headscale's
+      // own recovery (ops run one at a time). 2026-11-22: val-0 and headscale
+      // lost the same machine, and val-0's turn came first. It waits for
+      // headscale to be back.
+      if (key !== "headscale" && (!isComponentKey(key) || COMPONENT_KINDS[key].mesh) && this.meshDown(launch)) {
+        if (!opts.escalate) this.deferRecovery(launch.id, key);
+        return;
+      }
       // a softsign validator moves only once the chain shows its old lease
       // closed: an old container still signing beside the new one is a
       // double-sign. tmkms keeps its own watermark, so it needs no proof.
       if (key.startsWith("val-") && spec.security.keyMode === "softsign" && incident.status !== "lease-not-active") {
+        if (opts.escalate) this.escalationsOver.add(incident.id);
         await this.notify(launch, key, `${key} needs you`, `${key} is unreachable but its lease is still open; a softsign validator is only moved automatically once the provider has closed the lease. Relaunch it by hand if the provider is gone.`);
         return;
       }
       if (key === "headscale" && (!spec.topology.headscale.backup || meshBackupUnverified(this.db, launch.id))) {
+        if (opts.escalate) this.escalationsOver.add(incident.id);
         await this.notify(
           launch,
           key,
@@ -2403,9 +2528,16 @@ export class FleetService {
         );
         return;
       }
-      await this.requestRelaunch(launch, row, { auto: true });
+      // the chain's only validator would crawl from an old backup: a fresh
+      // one first, and the relaunch on a later pass, once it is taken
+      if (key.startsWith("val-") && (await this.freshBackupFirst(launch, incident, key))) {
+        if (!opts.escalate) this.deferRecovery(launch.id, key);
+        this.autoStarted.add(launch.id);
+        return;
+      }
+      await this.requestRelaunch(launch, row, { auto: true, ...(stayOn ? { stayOn: true } : {}), ...(ahead ? { ahead: true } : {}) });
     } else if (action === "force-redeploy") {
-      this.requestForceRedeploy(launch, row, { auto: true });
+      this.requestForceRedeploy(launch, row, { auto: true, ...(ahead ? { ahead: true } : {}) });
     } else {
       this.recentAutoRestarts(launch.id, key, true);
       await this.restart(launch, row);
@@ -2418,11 +2550,46 @@ export class FleetService {
       launch,
       key,
       `recovering ${key} automatically`,
-      (opts.escalate
+      (opts.escalate === "force-redeploy"
         ? `${key} is still down ${RESTART_GRACE_MS / 60_000} min after an automatic restart (${incident.cause}): started ${action} of ${key} to re-create its container.`
-        : `${incident.cause}: started ${action} of ${key}.`) +
+        : opts.escalate === "redeploy-in-place"
+          ? `${key} is still down after its container was re-created (${incident.cause}): closing its deployment and starting a new one, on the same provider if it bids.`
+          : opts.escalate
+            ? `${key} is still down after a new deployment on the same provider (${incident.cause}): moving it to another provider.`
+            : `${incident.cause}: started ${action} of ${key}.`) +
         (signing ? " Its transactions are signed with the launcher's grant." : " Its transactions wait for your Keplr signature (unattended signing is off)."),
     );
+  }
+
+  /**
+   * Every op in progress was started by auto-recovery, none of them works on
+   * headscale, and the launch is stopped on a failed step of theirs. Nobody
+   * is at the desk for such an op, and when headscale is down too it cannot
+   * get past any step that needs the mesh (a join key, most often), while
+   * headscale's recovery would queue behind it: each waiting on the other.
+   * 2026-11-22: val-0's new deployment stopped on its join key and held
+   * headscale's redeploy back until the op was aborted by hand.
+   */
+  private parkedAutoOps(launch: LaunchRow): boolean {
+    if (this.db.getLaunch(launch.id)?.status !== "paused") return false;
+    const active = this.db.listFleetOps(launch.id, "active");
+    if (active.length === 0) return false;
+    const auto = active.every((o) => {
+      const p = JSON.parse(o.params_json) as { auto?: boolean; key?: string };
+      return p.auto === true && p.key !== "headscale";
+    });
+    if (!auto) return false;
+    const ids = new Set(active.map((o) => `op${o.id}`));
+    const failed = this.db.listSteps(launch.id).filter((s) => s.status === "error");
+    return failed.length > 0 && failed.every((s) => ids.has(s.name.split(":")[0]!));
+  }
+
+  /** The headscale this fleet's mesh runs on (its own, or the fleet's it shares) reads down. */
+  private meshDown(launch: LaunchRow): boolean {
+    const owner = this.spec(launch).topology.headscale.reuseFleet ?? launch.id;
+    const reading = this.db.listComponentHealth(owner).find((h) => h.component === "headscale");
+    // only what stops it serving: a low escrow, say, mints keys all the same
+    return reading?.status === "unreachable" || reading?.status === "lease-not-active";
   }
 
   /** Automatic re-runs of a failed step per "launchId:step": how many so far. */
@@ -2431,7 +2598,8 @@ export class FleetService {
   /**
    * Whether a paused launch should be driven again by itself: true when the
    * step it stopped at belongs to an op automatic recovery started, failed
-   * on a broken connection (isNetworkError) and has waited out its delay
+   * on a broken connection (isNetworkError) or on a container its provider
+   * could not reach into (TRANSIENT_SHELL_ERROR), and has waited out its delay
    * (1, 2, 5, then 10 minutes after each failure).
    *
    * Nobody is watching an automatic op, and a failed step waits for a click
@@ -2453,11 +2621,23 @@ export class FleetService {
       }
     }
     // the drive stops at its first failure: an error it cannot retry holds
-    // the launch whatever the others are
-    if (failed.length !== 1) return false;
-    const step = failed[0]!;
+    // the launch whatever the others are. More than one failed step only
+    // when headscale's recovery ran ahead of an op stopped on the mesh
+    // (parkedAutoOps): the one a drive meets first is the one judged
+    if (failed.length === 0) return false;
+    const aheadOps = new Set(
+      this.db
+        .listFleetOps(launchId, "active")
+        .filter((o) => (JSON.parse(o.params_json) as { ahead?: boolean }).ahead)
+        .map((o) => `op${o.id}`),
+    );
+    const step = failed.find((s) => aheadOps.has(s.name.split(":")[0]!)) ?? failed[0]!;
+    if (failed.length > 1 && !failed.every((s) => RETRIED_ALONE.test(s.error ?? ""))) return false;
     const m = /^op(\d+):/.exec(step.name);
-    if (!m || !step.error || !isNetworkError(step.error)) return false;
+    // also a provider that could not reach into a container: one not up yet,
+    // or headscale's while it is down and being recovered (the step that
+    // mints a join key from it then goes through on a later run)
+    if (!m || !step.error || !RETRIED_ALONE.test(step.error)) return false;
     const op = this.db.listFleetOps(launchId, "active").find((o) => o.id === Number(m[1]));
     if (!op || !(JSON.parse(op.params_json) as { auto?: boolean }).auto) return false;
     const key = `${launchId}:${step.name}`;
@@ -3064,7 +3244,7 @@ export class FleetService {
   async requestRelaunch(
     launch: LaunchRow,
     component: FleetComponentRow,
-    opts: { manualBid?: boolean; auto?: boolean } = {},
+    opts: { manualBid?: boolean; auto?: boolean; stayOn?: boolean; ahead?: boolean } = {},
   ): Promise<number> {
     // headscale relaunches through a dedicated flow (headscaleRelaunchSteps):
     // a naive redeploy re-keys the whole mesh. A shared-mesh fleet has no
@@ -3091,8 +3271,11 @@ export class FleetService {
     }
     const prefs = this.db.providerPrefs(launch.owner);
     // always move OFF the current provider (that's the point of a relaunch),
-    // plus the wallet's global avoid list
-    const avoidProviders = [...new Set([component.provider, ...prefs.avoid])];
+    // plus the wallet's global avoid list. Unless it is asked to stay: then
+    // the current provider's bid is the one to take (RelaunchParams.stayOn)
+    const avoidProviders = opts.stayOn
+      ? prefs.avoid.filter((p) => p !== component.provider)
+      : [...new Set([component.provider, ...prefs.avoid])];
     // a previous relaunch on this component may still be active (the user
     // clicked again, or aborted and re-clicked). Two concurrent relaunch ops on
     // one component ping-pong: each op's close step reads the component row,
@@ -3129,6 +3312,8 @@ export class FleetService {
       // the serving sentry's move takes the public domains and mesh clients along
       ...(component.key.startsWith("sentry-") ? { serving } : {}),
       ...(opts.manualBid ? { manualBid: true } : {}),
+      ...(opts.stayOn ? { stayOn: component.provider } : {}),
+      ...(opts.ahead ? { ahead: true } : {}),
       // started by auto-recovery: its txs may be signed with the grant
       ...(opts.auto ? { auto: true } : {}),
     });
@@ -3200,11 +3385,77 @@ export class FleetService {
     return { record, reason: "" };
   }
 
+  /**
+   * How far the backup a relaunched node would restore is behind the chain,
+   * when that matters: the fleet has one validator, and a node that is the
+   * chain's only validator does not fast-sync what it is missing. It goes
+   * straight into consensus, tries to propose each old height itself, fails
+   * (its signer refuses heights it has signed past) and only then takes the
+   * block from a sentry: about a block a minute. 2026-11-23: devnet's
+   * validator came back from a day-old backup 57,800 blocks behind a
+   * stopped chain, weeks away at that pace, while a sentry held the head.
+   * Null when the backup is close enough, or the head cannot be read.
+   */
+  private async backupBehind(launch: LaunchRow): Promise<{ head: number; from: number; minutes: number } | null> {
+    const spec = this.spec(launch);
+    if (isServicesFleet(spec) || spec.join || spec.topology.validators.count !== 1) return null;
+    if (!autoRestoreEnabled(this.db, launch.id)) return null;
+    const url = await this.sentryRpcUrl(launch).catch(() => null);
+    const head = url ? await this.services.rpc.status(url).then((st) => st.latestBlockHeight).catch(() => 0) : 0;
+    if (!head) return null;
+    const from = this.usableBackup(launch).record?.height ?? 0;
+    return head - from > STALE_BACKUP_BLOCKS ? { head, from, minutes: head - from } : null;
+  }
+
+  /**
+   * Start a chain-data backup for the automatic relaunch of the chain's only
+   * validator to restore, when the latest one is too far behind
+   * (backupBehind). The chain is stopped while that validator is down, so a
+   * sentry holds exactly the head and the copy interrupts nothing. Once per
+   * outage: a backup that was asked for and did not help is not asked for
+   * again, and the relaunch goes on with what there is. False when none was
+   * started (not needed, or not possible: no bucket, no second sentry).
+   */
+  private async freshBackupFirst(launch: LaunchRow, incident: IncidentRow, key: string): Promise<boolean> {
+    const since = Date.parse(incident.opened_at);
+    const asked = this.db
+      .listFleetOps(launch.id)
+      .some((o) => o.kind === "data-backup" && Date.parse(o.created_at) >= since && (JSON.parse(o.params_json) as DataBackupParams).before === key);
+    if (asked) return false;
+    const behind = await this.backupBehind(launch);
+    if (!behind) return false;
+    let source: string;
+    try {
+      source = this.requestDataBackup(launch, { auto: true, before: key }).source;
+    } catch (e) {
+      console.log(`[auto-recover] ${key}: no fresh backup before its relaunch (${e instanceof Error ? e.message : e})`);
+      return false;
+    }
+    await this.notify(
+      launch,
+      key,
+      `backing up the chain before ${key} is relaunched`,
+      `${key} is the chain's only validator, and the latest backup it could restore ${behind.from ? `is at height ${behind.from.toLocaleString("en-US")}` : "does not exist"} while the chain stopped at ${behind.head.toLocaleString("en-US")}: it would not catch up from there. Copying ${source}'s chain data first; the relaunch follows once that is done.`,
+    );
+    return true;
+  }
+
   /** The confirm-dialog warning for an op that places a node with nothing to restore. */
   async scratchSyncWarnings(launch: LaunchRow, key: string): Promise<string[]> {
     if (!/^(val|sentry)-\d+$/.test(key)) return [];
     const { scratchSync } = await this.backupStanding(launch).catch(() => ({}) as { scratchSync?: undefined });
-    if (!scratchSync) return [];
+    if (!scratchSync) {
+      // a backup exists, but too far back for the chain's only validator
+      const behind = key.startsWith("val-") ? await this.backupBehind(launch).catch(() => null) : null;
+      if (!behind) return [];
+      return [
+        `${STALE_BACKUP_WARNING} ${behind.from.toLocaleString("en-US")} and the chain is at ` +
+          `${behind.head.toLocaleString("en-US")}. ${key} is this chain's only validator, and such a node does not ` +
+          `fast-sync the ${(behind.head - behind.from).toLocaleString("en-US")} blocks it is missing: it takes them ` +
+          `about one a minute (${formatHours(behind.minutes / 60)}), and the chain stays stopped until it is through. ` +
+          "Take a backup now (chain backups… → Back up now), while a sentry holds the head, and relaunch from that.",
+      ];
+    }
     return [
       `No chain-data backup to start from (${scratchSync.reason}): the new ${key} replays all ` +
         `~${scratchSync.blocks.toLocaleString("en-US")} blocks from its peers, about ${formatHours(scratchSync.hours)} ` +
@@ -3972,7 +4223,7 @@ export class FleetService {
    * only sentry-0 the public endpoints and the validator's path go quiet
    * for the copy, which the UI warns about (and the schedule never does).
    */
-  requestDataBackup(launch: LaunchRow, opts: { auto?: boolean } = {}): { opId: number; source: string } {
+  requestDataBackup(launch: LaunchRow, opts: { auto?: boolean; before?: string } = {}): { opId: number; source: string } {
     const spec = this.spec(launch);
     if (isServicesFleet(spec)) throw new Error("a services fleet has no chain data");
     if (!dataBackupStorage(spec, launchDirs(this.workRoot, launch.id).secrets)) {
@@ -3987,6 +4238,7 @@ export class FleetService {
     const opId = this.db.createFleetOp(launch.id, "data-backup", {
       source: source.key,
       ...(opts.auto ? { auto: true } : {}),
+      ...(opts.before ? { before: opts.before } : {}),
     } satisfies DataBackupParams);
     return { opId, source: source.key };
   }
@@ -5061,7 +5313,7 @@ export class FleetService {
     } satisfies SwitchSentryParams);
   }
 
-  requestForceRedeploy(launch: LaunchRow, component: FleetComponentRow, opts: { auto?: boolean } = {}): number {
+  requestForceRedeploy(launch: LaunchRow, component: FleetComponentRow, opts: { auto?: boolean; ahead?: boolean } = {}): number {
     const running = this.db
       .listFleetOps(launch.id)
       .find(
@@ -5073,7 +5325,11 @@ export class FleetService {
     if (running) {
       throw new Error(`a redeploy op (#${running.id}) is already in progress for ${component.key}`);
     }
-    return this.db.createFleetOp(launch.id, "force-redeploy", { key: component.key, ...(opts.auto ? { auto: true } : {}) });
+    return this.db.createFleetOp(launch.id, "force-redeploy", {
+      key: component.key,
+      ...(opts.auto ? { auto: true } : {}),
+      ...(opts.ahead ? { ahead: true } : {}),
+    });
   }
 
   /**

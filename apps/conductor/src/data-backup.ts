@@ -644,6 +644,9 @@ export interface DataBackupParams {
   /** the node copied; picked by backupSource at request time */
   source: string;
   auto?: boolean;
+  /** Taken ahead of this validator's automatic relaunch, for it to restore
+   *  (FleetService.freshBackupFirst): once per outage. */
+  before?: string;
 }
 
 export function dataBackupSteps(opId: number, params: DataBackupParams, spec: LaunchSpec): StepDef[] {

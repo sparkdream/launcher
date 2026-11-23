@@ -652,6 +652,7 @@ export async function postFleetAction(
     haltHeight?: number;
     planName?: string;
     manualBid?: boolean;
+    stayOn?: boolean;
     archiveDir?: string;
     validate?: boolean;
     endHeight?: number;
@@ -661,7 +662,7 @@ export async function postFleetAction(
     walletLogin?: { enabled: boolean; minTrustLevel?: string; domain?: string };
     web3?: Record<string, unknown> | null;
   } = {},
-): Promise<{ status?: string; note?: string; warnings?: string[]; confirmPrompt?: string; backupFirst?: boolean; error?: string }> {
+): Promise<{ status?: string; note?: string; warnings?: string[]; confirmPrompt?: string; backupFirst?: boolean; backupBehind?: boolean; error?: string }> {
   const res = await afetch(`/api/fleet/${launchId}/${dseq}/actions`, {
     method: "POST",
     headers: { "content-type": "application/json" },
@@ -669,7 +670,7 @@ export async function postFleetAction(
   });
   // 409 carries either pre-action warnings (confirmable) or a refusal error
   if (res.status === 409) {
-    return res.json() as Promise<{ warnings?: string[]; confirmPrompt?: string; backupFirst?: boolean; error?: string }>;
+    return res.json() as Promise<{ warnings?: string[]; confirmPrompt?: string; backupFirst?: boolean; backupBehind?: boolean; error?: string }>;
   }
   return json(res);
 }

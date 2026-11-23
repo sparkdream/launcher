@@ -6,7 +6,7 @@ import { TypeUrl, UNATTENDED_MSG_TYPES, type Msg } from "@sparkdream/akash-tx";
 import { testnetSpec, withDefaults, type LaunchSpec } from "@sparkdream/launch-spec";
 import { ConductorDb } from "../src/db.js";
 import { runLaunch, runWithSigner } from "../src/engine.js";
-import { AUTO_RETRY_LIMIT, FleetService, HEADSCALE_RESTART, RESTART_GRACE_MS, TOGETHER_HOLD_MS, UNREACHABLE_HOLD_MS } from "../src/fleet.js";
+import { AUTO_RETRY_LIMIT, FleetService, HEADSCALE_RESTART, REDEPLOY_GRACE_MS, RESTART_GRACE_MS, TOGETHER_HOLD_MS, UNREACHABLE_HOLD_MS } from "../src/fleet.js";
 import { buildOpSteps, buildPreLaunchOpSteps } from "../src/fleet-ops.js";
 import { allSteps } from "../src/index.js";
 import { setAlertSettings } from "../src/incidents.js";
@@ -277,6 +277,181 @@ describe("automatic recovery", () => {
     const done = await driveUnattended(w);
     expect(done.status).toBe("completed");
     expect(w.chain.execs.flatMap((e) => e.msgs.map((m) => m.typeUrl))).toEqual([TypeUrl.UpdateDeployment]);
+  }, 240_000);
+
+  /**
+   * A wedged headscale whose restart and re-created container are both done
+   * and past their time, still down. `gone`: its provider reports no running
+   * container (the machine under it died).
+   */
+  async function redeployDidNotTake(w: World, gone: boolean) {
+    w.fleet.setAutoRecoverPolicy(w.db.getLaunch("fl")!, { enabled: true });
+    w.services.provider.headscaleSelf = "wedged";
+    const incident = await headscaleDark(w);
+    const past = new Date(Date.now() - RESTART_GRACE_MS - 1000).toISOString();
+    w.db.updateIncident(incident.id, { confirmed_at: new Date(Date.now() - 3_600_000).toISOString() });
+    w.db.setSetting("auto-restarts:fl:headscale", JSON.stringify([past]));
+    await w.fleet.tick("fl");
+    await w.fleet.trackIncidents("fl");
+    const redeploy = w.db.listFleetOps("fl", "active")[0]!;
+    expect(redeploy.kind).toBe("force-redeploy");
+    settle(w, redeploy.id);
+    if (gone) {
+      const status = w.services.provider.leaseStatus.bind(w.services.provider);
+      const dseq = w.db.listFleetComponents("fl").find((c) => c.key === "headscale")!.dseq;
+      w.services.provider.leaseStatus = async (...a: Parameters<typeof status>) => {
+        const st = (await status(...a)) as { services: Record<string, object> };
+        if (a[2] !== dseq) return st;
+        return { ...st, services: Object.fromEntries(Object.entries(st.services).map(([k, v]) => [k, { ...v, available: 0 }])) };
+      };
+    }
+    return incident;
+  }
+
+  /** The op ran its course some time ago (without bringing the component back). */
+  function settle(w: World, opId: number) {
+    w.db.setFleetOpStatus(opId, "done");
+    w.db.db
+      .prepare("UPDATE fleet_ops SET created_at = ? WHERE id = ?")
+      .run(new Date(Date.now() - REDEPLOY_GRACE_MS - 1000).toISOString(), opId);
+  }
+
+  async function pass(w: World) {
+    await w.fleet.tick("fl");
+    await w.fleet.trackIncidents("fl");
+  }
+
+  it("redeploys on the same provider before it moves a component whose re-created container never came up (2026-11-22)", async () => {
+    const w = await launched();
+    const s = JSON.parse(w.db.getLaunch("fl")!.spec_json);
+    s.topology.headscale.backup = { s3: { endpoint: "https://s3.example", bucket: "mesh", region: "auto", accessKeyId: "k", secretRef: "secret:s3-backup" } };
+    w.db.setLaunchSpec("fl", JSON.stringify(s));
+    const provider = w.db.listFleetComponents("fl").find((c) => c.key === "headscale")!.provider;
+    await redeployDidNotTake(w, true);
+
+    await pass(w);
+    const inPlace = w.db.listFleetOps("fl", "active");
+    expect(inPlace.map((o) => o.kind)).toEqual(["relaunch"]);
+    const kept = JSON.parse(inPlace[0]!.params_json);
+    expect(kept).toMatchObject({ key: "headscale", auto: true, stayOn: provider });
+    expect(kept.avoidProviders).not.toContain(provider);
+    // nothing more while it runs, nor right after it
+    await pass(w);
+    expect(w.db.listFleetOps("fl").filter((o) => o.kind === "relaunch")).toHaveLength(1);
+
+    settle(w, inPlace[0]!.id);
+    await pass(w);
+    const move = w.db.listFleetOps("fl", "active");
+    expect(move.map((o) => o.kind)).toEqual(["relaunch"]);
+    const moved = JSON.parse(move[0]!.params_json);
+    expect(moved.stayOn).toBeUndefined();
+    expect(moved.avoidProviders).toContain(provider);
+
+    // the ladder ends there, and says so once
+    settle(w, move[0]!.id);
+    await pass(w);
+    await pass(w);
+    expect(w.db.listFleetOps("fl", "active")).toHaveLength(0);
+    expect(w.alerts.filter((a) => a.includes("giving up on automatic recovery"))).toHaveLength(1);
+  }, 240_000);
+
+  it("starts no new deployment for a container its provider reports running", async () => {
+    const w = await launched();
+    await redeployDidNotTake(w, false);
+    await pass(w);
+    await pass(w);
+    expect(w.db.listFleetOps("fl", "active")).toHaveLength(0);
+    expect(w.alerts.filter((a) => a.includes("giving up on automatic recovery"))).toHaveLength(1);
+  }, 240_000);
+
+  it("relaunches no mesh member while headscale is down too: its new deployment could not join (2026-11-22)", async () => {
+    const w = await launched();
+    w.fleet.setAutoRecoverPolicy(w.db.getLaunch("fl")!, { enabled: true });
+    await headscaleDark(w);
+    await sentryDies(w);
+    await pass(w);
+    expect(w.db.listFleetOps("fl", "active")).toHaveLength(0);
+
+    w.services.rpc.darkUrls.delete("headscale.sparkdream.io");
+    await pass(w);
+    await pass(w);
+    expect(w.db.listFleetOps("fl", "active").map((o) => JSON.parse(o.params_json).key)).toEqual(["sentry-1"]);
+  }, 240_000);
+
+  it("recovers headscale past an automatic op stopped on a failed step, and runs its steps first (2026-11-22)", async () => {
+    const w = await launched();
+    const s = JSON.parse(w.db.getLaunch("fl")!.spec_json);
+    s.topology.headscale.backup = { s3: { endpoint: "https://s3.example", bucket: "mesh", region: "auto", accessKeyId: "k", secretRef: "secret:s3-backup" } };
+    w.db.setLaunchSpec("fl", JSON.stringify(s));
+    await redeployDidNotTake(w, true);
+    // a validator's automatic relaunch, stopped where it asks headscale for a join key
+    const parked = w.db.createFleetOp("fl", "relaunch", { key: "val-0", generation: 1, auto: true });
+    w.db.db
+      .prepare("INSERT INTO launch_steps (launch_id, name, status, finished_at, error) VALUES ('fl', ?, 'error', ?, ?)")
+      .run(`op${parked}:deploy`, new Date().toISOString(), "lease shell: no active replicase for service");
+    w.db.setLaunchStatus("fl", "paused");
+    // such a failure is re-run by itself, like a broken connection
+    expect(await w.fleet.autoRetryDue("fl", Date.now() + 61_000)).toBe(true);
+
+    await pass(w);
+    const ops = w.db.listFleetOps("fl", "active").map((o) => ({ id: o.id, ...JSON.parse(o.params_json) }));
+    expect(ops.map((o) => o.key)).toEqual(["val-0", "headscale"]);
+    expect(ops[1]).toMatchObject({ auto: true, ahead: true });
+    expect(w.fleet.autoStarted.has("fl")).toBe(true);
+    const names = buildOpSteps(w.db, "fl").map((st) => st.name);
+    const first = (id: number) => names.findIndex((n) => n.startsWith(`op${id}:`));
+    expect(first(ops[1]!.id)).toBeLessThan(first(parked));
+
+  }, 240_000);
+
+  it("does not recover headscale past a stopped op the user started: that one is theirs to resume", async () => {
+    const w2 = await launched();
+    await redeployDidNotTake(w2, true);
+    const mine = w2.db.createFleetOp("fl", "relaunch", { key: "val-0", generation: 1 });
+    w2.db.db
+      .prepare("INSERT INTO launch_steps (launch_id, name, status, error) VALUES ('fl', ?, 'error', 'x')")
+      .run(`op${mine}:deploy`);
+    w2.db.setLaunchStatus("fl", "paused");
+    await pass(w2);
+    expect(w2.db.listFleetOps("fl", "active").map((o) => o.id)).toEqual([mine]);
+  }, 240_000);
+
+  it("backs up a sentry before it relaunches the chain's only validator from an old backup (2026-11-23)", async () => {
+    process.env.TEST_UNATTENDED_S3_SECRET = "s3cr3t";
+    const w = await launched();
+    const s = JSON.parse(w.db.getLaunch("fl")!.spec_json);
+    s.topology.headscale.backup = { s3: { endpoint: "https://s3.example", bucket: "bk", region: "auto", accessKeyId: "k", secretRef: "env:TEST_UNATTENDED_S3_SECRET" } };
+    w.db.setLaunchSpec("fl", JSON.stringify(s));
+    w.fleet.setAutoRecoverPolicy(w.db.getLaunch("fl")!, { enabled: true });
+    // the chain stopped at 5000 with its validator; nothing was ever backed up
+    w.services.rpc.stoppedHeights.set("", { height: 5000, catchingUp: false });
+    const val = w.db.listFleetComponents("fl").find((c) => c.key === "val-0")!;
+    w.services.api.leaseStates.set(val.dseq, "closed");
+    await pass(w);
+    await pass(w);
+    const backup = w.db.listFleetOps("fl", "active");
+    expect(backup.map((o) => o.kind)).toEqual(["data-backup"]);
+    expect(JSON.parse(backup[0]!.params_json)).toMatchObject({ source: "sentry-1", auto: true, before: "val-0" });
+    expect(w.alerts).toContain("sparkdream: backing up the chain before val-0 is relaunched");
+
+    // the relaunch follows the backup, and no second backup is asked for
+    // even when the first left nothing to restore
+    w.db.setFleetOpStatus(backup[0]!.id, "done");
+    await pass(w);
+    await pass(w);
+    const next = w.db.listFleetOps("fl", "active");
+    expect(next.map((o) => o.kind)).toEqual(["relaunch"]);
+    expect(JSON.parse(next[0]!.params_json)).toMatchObject({ key: "val-0", auto: true });
+    expect(w.db.listFleetOps("fl").filter((o) => o.kind === "data-backup")).toHaveLength(1);
+  }, 240_000);
+
+  it("leaves the next try to whoever worked on the component by hand since the last automatic one", async () => {
+    const w = await launched();
+    await redeployDidNotTake(w, true);
+    w.db.setFleetOpStatus(w.db.createFleetOp("fl", "force-redeploy", { key: "headscale" }), "done");
+    await pass(w);
+    expect(w.db.listFleetOps("fl", "active")).toHaveLength(0);
+    expect(w.alerts.some((a) => a.includes("needs you") || a.includes("giving up"))).toBe(false);
   }, 240_000);
 
   it("counts no check taken while the launcher's own machine stalls, and moves nothing on one", async () => {

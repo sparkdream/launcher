@@ -908,6 +908,8 @@ export default function Page() {
   // chain-data backups dialog (data-backup / data-restore ops), by launch id
   const [chainBackupsFor, setChainBackupsFor] = useState<string | null>(null);
   // the battle game's onchain records dialog
+  /** The component whose relaunch is being asked about: where should it go? */
+  const [relaunchFor, setRelaunchFor] = useState<{ launchId: string; dseq: string; key: string; provider: string } | null>(null);
   const [battleWeb3For, setBattleWeb3For] = useState<{ launchId: string; dseq: string; chainFleet: boolean } | null>(null);
   // design 4a: the resize dialog (sizes from GET resize-options)
   const [resizeFor, setResizeFor] = useState<{
@@ -2057,6 +2059,7 @@ export default function Page() {
       haltHeight?: number;
       planName?: string;
       manualBid?: boolean;
+      stayOn?: boolean;
       size?: "small" | "standard" | "large";
       /** already confirmed in a dialog (resize): skip the warnings round trip */
       confirm?: boolean;
@@ -2078,8 +2081,11 @@ export default function Page() {
       // it turns hours of replay into minutes (the op is asked for again after)
       if (first.backupFirst) {
         const backUp = window.confirm(
-          `${action === "resize" ? "This resize" : "This move"} has no chain-data backup to start from, so the new node ` +
-            "replays the whole chain from its peers (see the estimate on the next screen).\n\n" +
+          (first.backupBehind
+            ? "The latest chain-data backup is far behind the chain, and this is the chain's only validator: it would take the " +
+              "missing blocks about one a minute, with the chain stopped until it is through (see the estimate on the next screen).\n\n"
+            : `${action === "resize" ? "This resize" : "This move"} has no chain-data backup to start from, so the new node ` +
+              "replays the whole chain from its peers (see the estimate on the next screen).\n\n") +
             "OK: take a backup first (opens chain backups…; run this again once it is done, it then starts from the backup).\n" +
             "Cancel: go on without one.",
         );
@@ -4600,6 +4606,56 @@ export default function Page() {
           </div>
         );
       })()}
+
+      {relaunchFor && (
+        <div className="modal-scrim" onClick={() => setRelaunchFor(null)}>
+          <div className="modal" style={{ maxWidth: 520 }} onClick={(e) => e.stopPropagation()}>
+            <div className="k">Relaunch {relaunchFor.key}</div>
+            <p className="note">
+              Its deployment is closed and a new one is started. Where should the new one go?
+            </p>
+            <div style={{ display: "flex", flexDirection: "column", gap: 7, marginTop: 12 }}>
+              {(
+                [
+                  [
+                    "Let the launcher pick",
+                    `Moves it off ${relaunchFor.provider}: leases the best bid your selection policy accepts (audit, uptime, price cap, avoid list) from another provider.`,
+                    {},
+                  ],
+                  [
+                    `Stay on ${relaunchFor.provider}`,
+                    "Leases this provider's bid when it makes one, whatever the policy would pick. For a provider you chose on purpose whose deployment broke, where a fresh one often comes up. If it does not bid, the launcher picks as above.",
+                    { stayOn: true },
+                  ],
+                  [
+                    "Choose the bid myself",
+                    "Pauses in the Launch panel with every bid received until you pick one. Your pick is leased whatever the policy says about it.",
+                    { manualBid: true },
+                  ],
+                ] as const
+              ).map(([title, desc, extra]) => (
+                <button
+                  key={title}
+                  onClick={() => {
+                    const { launchId, dseq } = relaunchFor;
+                    setRelaunchFor(null);
+                    void fleetAction(launchId, dseq, "relaunch", extra);
+                  }}
+                  style={{ display: "flex", flexDirection: "column", gap: 2, padding: "10px 12px", borderRadius: 9, border: "1px solid rgba(255,255,255,.12)", background: "rgba(255,255,255,.03)", color: "#ecedf2", cursor: "pointer", textAlign: "left" }}
+                >
+                  <span style={{ fontSize: 13, fontWeight: 600 }}>{title}</span>
+                  <span style={{ fontSize: 12, color: "#9a9bab", lineHeight: 1.45 }}>{desc}</span>
+                </button>
+              ))}
+            </div>
+            <div style={{ display: "flex", justifyContent: "flex-end", marginTop: 14 }}>
+              <button className="btn" onClick={() => setRelaunchFor(null)}>
+                cancel
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {meshBackupForm && (
         <div className="modal-scrim" onClick={() => !meshBackupBusy && setMeshBackupForm(null)}>
@@ -7397,20 +7453,10 @@ export default function Page() {
                                   </button>
                                   <button
                                     className="btn amber"
-                                    onClick={() => fleetAction(f.launchId, c.dseq, "relaunch")}
+                                    title="Close this deployment and start a new one. Asks where it should go: wherever your selection policy picks, back on the same provider, or a bid you choose."
+                                    onClick={() => setRelaunchFor({ launchId: f.launchId, dseq: c.dseq, key: c.key, provider: c.providerName || c.provider })}
                                   >
-                                    relaunch
-                                  </button>
-                                  <button
-                                    className="btn amber"
-                                    title="Relaunch, but stop at the lease and list every bid so you can pick one. Your pick is leased whatever the selection policy says about it (price, uptime, avoid list)."
-                                    onClick={() =>
-                                      fleetAction(f.launchId, c.dseq, "relaunch", {
-                                        manualBid: true,
-                                      })
-                                    }
-                                  >
-                                    relaunch: pick bid…
+                                    relaunch…
                                   </button>
                                   <button
                                     className="btn red"
@@ -7465,20 +7511,10 @@ export default function Page() {
                                   )}
                                   <button
                                     className="btn amber"
-                                    onClick={() => fleetAction(f.launchId, c.dseq, "relaunch")}
+                                    title="Close this deployment and start a new one. Asks where it should go: wherever your selection policy picks, back on the same provider, or a bid you choose."
+                                    onClick={() => setRelaunchFor({ launchId: f.launchId, dseq: c.dseq, key: c.key, provider: c.providerName || c.provider })}
                                   >
-                                    relaunch
-                                  </button>
-                                  <button
-                                    className="btn amber"
-                                    title="Relaunch, but stop at the lease and list every bid so you can pick one. Your pick is leased whatever the selection policy says about it (price, uptime, avoid list)."
-                                    onClick={() =>
-                                      fleetAction(f.launchId, c.dseq, "relaunch", {
-                                        manualBid: true,
-                                      })
-                                    }
-                                  >
-                                    relaunch: pick bid…
+                                    relaunch…
                                   </button>
                                 </>
                               )}

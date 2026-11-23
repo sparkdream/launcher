@@ -64,7 +64,7 @@ import type { SshTarget } from "./services.js";
 import { sessionRoles, type SessionRole } from "./sessions.js";
 import { readMastodonSecrets, stashSmtpPassword } from "./components/mastodon-secrets.js";
 import { resolveSmtpPasswordSource, servicesSpecDraft, servicesSpecFrom, type ServicesDraft } from "./services-spec.js";
-import { describePendingTx, FleetService, uploadDirFor } from "./fleet.js";
+import { describePendingTx, FleetService, STALE_BACKUP_WARNING, uploadDirFor } from "./fleet.js";
 import { BackupError, BackupService } from "./backup.js";
 import { buildOpSteps, buildPreLaunchOpSteps } from "./fleet-ops.js";
 import { resolveSharedHeadscale } from "./headscale-reuse.js";
@@ -294,6 +294,9 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
               // failed relink sat there.
               await fleet.tick(launch.id).catch(() => {});
               await fleet.trackIncidents(launch.id).catch(() => {});
+              // headscale's recovery, started past an automatic op that is
+              // stopped waiting on the mesh: run it (its steps come first)
+              if (fleet.autoStarted.delete(launch.id)) drive(launch.id, JSON.parse(launch.spec_json));
               broadcast({ type: "health", launchId: launch.id, health: deps.db.listComponentHealth(launch.id) });
             }
           }),
@@ -871,6 +874,9 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
       endHeight?: number;
       /** relaunch: park at the lease step and let the operator pick the bid. */
       manualBid?: boolean;
+      /** relaunch: a new deployment on the provider the component runs on,
+       *  when it bids (RelaunchParams.stayOn); the policy places it otherwise. */
+      stayOn?: boolean;
     };
     const launch = deps.db.getLaunch(launchId);
     if (!launch) return reply.status(404).send({ error: "launch not found" });
@@ -900,6 +906,11 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
         // (providers.policy.manualBid, or the component group's override),
         // in which case the relaunch parks for a pick whether asked or not
         const picksBids = body.manualBid === true || manualBidRequired(spec, component.key);
+        if (body.stayOn === true && launch.status !== "completed" && !launchStepsDone(launchId, spec)) {
+          return reply.status(409).send({
+            error: `${component.key} can be relaunched on the same provider only once the launch has finished: until then a relaunch re-places it through the launch itself, on another provider`,
+          });
+        }
         // "Move this component to another provider" is one user intent; how
         // it is carried out depends on whether the launch has finished. A
         // relaunch OP cannot run mid-launch (buildOpSteps appends op steps
@@ -963,17 +974,22 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
             warnings,
             // a backup would turn hours of replay into minutes: the UI offers it first
             ...(scratch.length > 0 ? { backupFirst: true } : {}),
+            // a backup exists, only too far back (the chain's only validator)
+            ...(scratch[0]?.startsWith(STALE_BACKUP_WARNING) ? { backupBehind: true } : {}),
             ...(component.key.startsWith("val-") ? { confirmPrompt: "Proceed?" } : {}),
           });
         }
         let opId: number;
         try {
-          opId = await fleet.requestRelaunch(launch, component, { manualBid: picksBids });
+          opId = await fleet.requestRelaunch(launch, component, {
+            manualBid: picksBids && body.stayOn !== true,
+            ...(body.stayOn === true ? { stayOn: true } : {}),
+          });
         } catch (e) {
           return reply.status(409).send({ error: String(e instanceof Error ? e.message : e) });
         }
         drive(launchId, spec);
-        return { status: "relaunch-started", opId, manualBid: picksBids };
+        return { status: "relaunch-started", opId, manualBid: picksBids && body.stayOn !== true };
       }
       case "remove": {
         try {

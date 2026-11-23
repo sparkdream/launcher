@@ -113,6 +113,25 @@ const DEPOSIT: Record<string, string> = { uakt: "5000000", uact: "5000000" };
  *  softsign validator starts signing. */
 const DOUBLE_SIGN_WINDOW = 20;
 
+/**
+ * The bid that keeps a relaunch on the provider it asked to stay on, if
+ * there is one to take. The operator placed the component there, so what the
+ * policy merely prefers (price, spread, the preference order) is set aside;
+ * what the provider cannot do (a missing storage class, no custom domains),
+ * a spec exclusion and a provider the op itself has given up on are not.
+ */
+export function stayOnBid(
+  open: Bid[],
+  stayOn: string | undefined,
+  avoid: ReadonlySet<string>,
+  decision: PolicyDecision,
+): Bid | undefined {
+  if (!stayOn || avoid.has(stayOn)) return undefined;
+  const rejection = decision.rejected.find((r) => r.provider === stayOn);
+  if (rejection && (rejection.fatal || /^(excluded by spec|unknown provider)/.test(rejection.reason))) return undefined;
+  return open.find((b) => b.bid.id.provider === stayOn);
+}
+
 export interface RelaunchParams {
   key: string;
   generation: number;
@@ -123,6 +142,17 @@ export interface RelaunchParams {
   /** Operator picks the bid by hand: the lease step parks with the bid list
    *  on this op row instead of applying the selection policy. */
   manualBid?: boolean;
+  /** The provider the component runs on, to be kept if it bids: a fresh
+   *  deployment there often comes up where the old one would not (a dead
+   *  machine among the provider's own), and the operator chose that
+   *  provider. Its bid is leased ahead of the policy's pick; when it does
+   *  not bid, or the op has since left it, the policy places the component
+   *  as on any relaunch. */
+  stayOn?: string;
+  /** Run this op's steps before those of the ops started earlier (see
+   *  buildSteps): headscale's recovery, started while an automatic op waits
+   *  on the mesh it brings back. */
+  ahead?: boolean;
   /** The component was the fleet's serving sentry when the op was requested
    *  (serving-sentry.ts): its move takes the public domains and the mesh
    *  clients along. Absent on ops from before the role could move, where
@@ -2305,8 +2335,12 @@ export function relaunchSteps(
               })`
             : "its current provider did not bid"
           : undefined;
-      const chosen =
-        ((params.manualBid ?? manualBidRequired(spec, key)) || missedStay !== undefined) && open.length > 0
+      const kept = stayOnBid(open, params.stayOn, avoidProviders, decision);
+      if (kept) ctx.log(`${key}: leasing its current provider's bid (${kept.bid.id.provider}), to stay where it was placed`);
+      else if (params.stayOn) ctx.log(`${key}: its current provider (${params.stayOn}) has no bid to take, placing it by the policy`);
+      const chosen = kept
+        ? kept
+        : ((params.manualBid ?? manualBidRequired(spec, key)) || missedStay !== undefined) && open.length > 0
           ? await manualBidChoice(ctx, opId, p("lease"), key, deploy.dseq, open, providers, decision, missedStay)
           : decision.chosen;
       if (!chosen) {
@@ -3335,8 +3369,12 @@ export function headscaleRelaunchSteps(opId: number, params: RelaunchParams, spe
         requiresCustomDomain: deploy.requiresCustomDomain,
         providers,
       });
-      const chosen =
-        (params.manualBid ?? manualBidRequired(spec, key)) && open.length > 0
+      const kept = stayOnBid(open, params.stayOn, avoidProviders, decision);
+      if (kept) ctx.log(`headscale: leasing its current provider's bid (${kept.bid.id.provider}), to stay where it was placed`);
+      else if (params.stayOn) ctx.log(`headscale: its current provider (${params.stayOn}) has no bid to take, placing it by the policy`);
+      const chosen = kept
+        ? kept
+        : (params.manualBid ?? manualBidRequired(spec, key)) && open.length > 0
           ? await manualBidChoice(ctx, opId, p("lease"), key, deploy.dseq, open, providers, decision)
           : decision.chosen;
       if (!chosen) {
@@ -3708,7 +3746,16 @@ export function headscaleRelaunchSteps(opId: number, params: RelaunchParams, spe
   steps.push({
     name: p("verify"),
     async run(ctx) {
-      if (!(await ctx.services.rpc.httpOk(`https://${domain}/health`))) {
+      // more than one look: the dns step ends on the first answer through a
+      // record changed seconds ago, and the next request may still land on
+      // the old address (2026-11-22: one failed look here, 150 ms after the
+      // dns step passed, stopped an unattended recovery that had worked)
+      let healthy = false;
+      for (let attempt = 0; attempt < 12 && !healthy; attempt++) {
+        if (attempt > 0) await ctx.services.sleep(5000);
+        healthy = await ctx.services.rpc.httpOk(`https://${domain}/health`);
+      }
+      if (!healthy) {
         throw new Error(`headscale health check failed at ${domain} at the end of the op`);
       }
       ctx.db.setComponentState(ctx.launchId, key, "active");
@@ -6960,7 +7007,13 @@ function buildSteps(
   const spec = withDefaults(JSON.parse(launch.spec_json));
   const all: StepDef[] = [];
   const done = new Set(db.listSteps(launchId).filter((s) => s.status === "done").map((s) => s.name));
-  for (const op of db.listFleetOps(launchId) as FleetOpRow[]) {
+  // Ops run in the order they were started, except one marked `ahead`: its
+  // steps come first, so a drive runs them before it reaches the failed step
+  // of an op that waits on what this one repairs (finished steps skip, so
+  // the order of the rest does not change).
+  const isAhead = (o: FleetOpRow) => (JSON.parse(o.params_json) as { ahead?: boolean }).ahead === true;
+  const ordered = (db.listFleetOps(launchId) as FleetOpRow[]).slice().sort((a, b) => Number(isAhead(b)) - Number(isAhead(a)));
+  for (const op of ordered) {
     if (op.status !== "active" && op.status !== "done") continue;
     if (!wanted(op.kind)) continue;
     const steps: StepDef[] = [];
