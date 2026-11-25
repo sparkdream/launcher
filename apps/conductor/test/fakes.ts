@@ -852,7 +852,9 @@ export class FakeSsh {
   onHaltChange?: (haltedCount: number) => void;
 
   private noteHalt(): void {
-    this.onHaltChange?.(this.haltedAt.size);
+    // a node held back under the launcher hold (the halt upgrade's
+    // pre-upgrade copy) is out of the chain, not what keeps it halted
+    this.onHaltChange?.([...this.haltedAt.keys()].filter((id) => !this.heldContainers.has(id)).length);
   }
 
   /** Nodes currently stopped at their halt height. */
@@ -897,7 +899,9 @@ export class FakeSsh {
     // PID 1, so the container exits and the provider restarts it. SSH answers
     // only inside a boot window — model that as every other attempt landing in
     // the restart backoff, where a real provider reports no replicas at all.
-    if (this.haltedAt.has(id)) {
+    // (Under the launcher hold the entrypoint does not start the node, so the
+    // container stays up and its shell answers every time.)
+    if (this.haltedAt.has(id) && !this.heldContainers.has(id)) {
       const n = (this.haltingExecs.get(id) ?? 0) + 1;
       this.haltingExecs.set(id, n);
       if (n % 2 === 1) {
@@ -1436,6 +1440,11 @@ export function fakeServices(): FakeWorld {
     if (waitMode) {
       ssh.started.delete(sshId);
       ssh.crashLooping.delete(sshId);
+    } else if (ssh.holds.has(sshId)) {
+      // the hold file is in the node home: the new container's entrypoint
+      // finds it and leaves the node stopped, as the old one's did
+      ssh.started.delete(sshId);
+      ssh.heldContainers.add(sshId);
     } else {
       ssh.started.add(sshId);
       // the entrypoint boots the node itself now: on a volume nobody has

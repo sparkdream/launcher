@@ -1837,6 +1837,17 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
       return reply.status(409).send({ error: String(e instanceof Error ? e.message : e) });
     }
   });
+  app.get("/api/fleet/:launchId/data-backups/:name/download", async (req, reply) => {
+    const { launchId, name } = req.params as { launchId: string; name: string };
+    const launch = deps.db.getLaunch(launchId);
+    if (!launch) return reply.status(404).send({ error: "launch not found" });
+    if (denyForeign(req, reply, launch)) return;
+    try {
+      return fleet.dataBackupDownload(launch, name);
+    } catch (e) {
+      return reply.status(409).send({ error: String(e instanceof Error ? e.message : e) });
+    }
+  });
   app.delete("/api/fleet/:launchId/data-backups/:name", async (req, reply) => {
     const { launchId, name } = req.params as { launchId: string; name: string };
     const launch = deps.db.getLaunch(launchId);

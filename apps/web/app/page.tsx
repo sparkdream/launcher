@@ -942,13 +942,29 @@ export default function Page() {
     try {
       const { postDataBackup, getFleet } = await import("../lib/api");
       const res = await postDataBackup(launchId, settings);
-      if (res.source) {
+      // only a started backup carries an op: a changed setting answers with
+      // the settings, and its `source` is the sentry picked under "Copy from"
+      if (res.opId !== undefined) {
         showToast(`backing up ${res.source}'s chain data: follow it in the Launch panel`);
         setChainBackupsFor(null);
         openLaunch(launchId);
       } else if (wallet) {
         setFleet(await getFleet(wallet.address));
       }
+    } catch (e) {
+      setError(String(e));
+    }
+  };
+  // the chain backups dialog's download: a link to the encrypted file in the bucket
+  const [backupLink, setBackupLink] = useState<
+    { launchId: string; name: string; url: string; expiresAt: string; sha256: string | null } | null
+  >(null);
+  const linkChainBackup = async (launchId: string, name: string) => {
+    if (backupLink?.launchId === launchId && backupLink.name === name) return setBackupLink(null);
+    setError(null);
+    try {
+      const { getDataBackupDownload } = await import("../lib/api");
+      setBackupLink({ launchId, ...(await getDataBackupDownload(launchId, name)) });
     } catch (e) {
       setError(String(e));
     }
@@ -3925,18 +3941,22 @@ export default function Page() {
                       )}
                       {db.backups.map((b) => {
                         const latest = b.name === latestUsable;
-                        const tag = !b.verified ? "unverified" : b.blocker ? "not restorable" : latest ? "latest" : "usable";
+                        // a kept copy (the state before a halt upgrade) stays until it is deleted here
+                        const tag = !b.verified ? "unverified" : b.kept ? "kept" : b.blocker ? "not restorable" : latest ? "latest" : "usable";
+                        const link = backupLink?.launchId === f.launchId && backupLink.name === b.name ? backupLink : null;
+                        const curl = link ? `curl -fL -C - -o '${b.name}' '${link.url}'` : "";
                         return (
+                          <Fragment key={b.name}>
                           <div
-                            key={b.name}
-                            title={b.blocker ?? b.name}
-                            style={{ display: "grid", gridTemplateColumns: "120px minmax(0,1fr) auto auto", alignItems: "center", gap: 12, padding: "10px 13px", borderBottom: "1px solid rgba(255,255,255,.06)" }}
+                            title={b.kept ? `Kept: the chain's state ${b.kept}. Not part of the rolling pair; delete it when it is no longer needed.` : (b.blocker ?? b.name)}
+                            style={{ display: "grid", gridTemplateColumns: "120px minmax(0,1fr) auto auto auto", alignItems: "center", gap: 12, padding: "10px 13px", borderBottom: "1px solid rgba(255,255,255,.06)" }}
                           >
                             <span style={{ fontFamily: "'JetBrains Mono', monospace", fontSize: 12.5, color: b.blocker ? "#7d7e8c" : latest ? "#ecedf2" : "#c9cad6" }}>
                               {b.height.toLocaleString("en-US")}
                             </span>
                             <span style={{ fontSize: 12, color: "#9a9bab" }}>
                               {new Date(b.takenAt).toLocaleString()} · from {b.from}
+                              {b.kept ? ` · ${b.kept}` : ""}
                             </span>
                             <span
                               style={{
@@ -3944,12 +3964,19 @@ export default function Page() {
                                 fontWeight: 600,
                                 padding: "2px 8px",
                                 borderRadius: 99,
-                                color: !b.verified ? "#fbbf24" : b.blocker ? "#9a9bab" : latest ? "#4ade80" : "#c9cad6",
-                                background: !b.verified ? "rgba(251,191,36,.1)" : b.blocker ? "rgba(255,255,255,.04)" : latest ? "rgba(74,222,128,.1)" : "rgba(255,255,255,.07)",
+                                color: !b.verified ? "#fbbf24" : b.kept ? "#7dd3fc" : b.blocker ? "#9a9bab" : latest ? "#4ade80" : "#c9cad6",
+                                background: !b.verified ? "rgba(251,191,36,.1)" : b.kept ? "rgba(125,211,252,.1)" : b.blocker ? "rgba(255,255,255,.04)" : latest ? "rgba(74,222,128,.1)" : "rgba(255,255,255,.07)",
                               }}
                             >
                               {tag}
                             </span>
+                            <button
+                              className="bk-download"
+                              title={`Download ${b.name} from the bucket, to keep a copy of your own`}
+                              onClick={() => void linkChainBackup(f.launchId, b.name)}
+                            >
+                              {link ? "hide" : "download"}
+                            </button>
                             <button
                               className="bk-delete"
                               title={`Delete ${b.name} from the bucket`}
@@ -3959,6 +3986,40 @@ export default function Page() {
                               delete
                             </button>
                           </div>
+                          {link && (
+                            <div style={{ display: "flex", flexDirection: "column", gap: 8, padding: "10px 13px 12px", background: "rgba(125,211,252,.04)", borderBottom: "1px solid rgba(255,255,255,.06)", fontSize: 12, color: "#9a9bab", lineHeight: 1.5 }}>
+                              <span>
+                                The file comes straight from the bucket, still encrypted, and can be as large as the node's data. The link works
+                                until {new Date(link.expiresAt).toLocaleString()} and reads this one file: treat it as private.
+                              </span>
+                              <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                                <a className="bk-download" href={link.url} download={b.name} rel="noreferrer">
+                                  save with the browser
+                                </a>
+                                <button
+                                  className="bk-download"
+                                  title="A download that picks up where it stopped when the command is run again"
+                                  onClick={() => {
+                                    void navigator.clipboard.writeText(curl);
+                                    showToast("copied the curl command");
+                                  }}
+                                >
+                                  copy curl command
+                                </button>
+                              </div>
+                              {link.sha256 && (
+                                <span>
+                                  Check the download: <code>sha256sum {b.name}</code> must print{" "}
+                                  <code style={{ wordBreak: "break-all" }}>{link.sha256}</code>
+                                </span>
+                              )}
+                              <span>
+                                To unpack it you need this fleet's age key (<code>age.txt</code> in the launch's secrets, also inside a full
+                                launcher backup): <code style={{ wordBreak: "break-all" }}>age -d -i age.txt {b.name} | zstd -d | tar -x</code>
+                              </span>
+                            </div>
+                          )}
+                          </Fragment>
                         );
                       })}
                     </div>

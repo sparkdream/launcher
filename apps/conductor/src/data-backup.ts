@@ -57,7 +57,15 @@ export interface DataBackupRecord {
   /** read back from the bucket and unpacked end to end after the upload;
    *  backups taken before 2026-10-05 never were, and two of those were corrupt */
   verified?: boolean;
+  /** Why this copy is exempt from the rolling pair (the state just before a
+   *  halt upgrade, say). A kept copy stays in the bucket until it is deleted
+   *  by hand, and is never what a node starts from. */
+  kept?: string;
 }
+
+/** Name prefix of a kept copy: the rolling prune on the node lists \`data-*\` only. */
+const KEPT_PREFIX = "kept";
+const BACKUP_NAME = /^(data|kept)-[0-9TZ]+-h\d+\.tar\.zst\.age$/;
 
 /** sha256 of the fleet's genesis as the launcher holds it (val-0's home, the authority after a reset). */
 export function fleetGenesisSha(nodeDir: (key: string) => string): string | undefined {
@@ -104,6 +112,7 @@ export function restoreBlocker(
   record: DataBackupRecord,
 ): string | null {
   if (!record.verified) return `${record.name} was never read back after its upload, so it may not restore: delete it and take a new one`;
+  if (record.kept) return `${record.name} is kept as the chain's state ${record.kept}: it is there to go back to by hand, not to start a node from`;
   const sha = fleetGenesisSha(nodeDir);
   if (record.genesisSha && sha && record.genesisSha !== sha) {
     return `${record.name} was taken on a different genesis (the chain was reset since)`;
@@ -148,8 +157,9 @@ export function dataBackups(db: ConductorDb, launchId: string): DataBackupRecord
   return raw ? (JSON.parse(raw) as DataBackupRecord[]) : [];
 }
 
+/** The newest backup of the rolling pair (a kept copy is not one a node starts from). */
 export function lastDataBackup(db: ConductorDb, launchId: string): DataBackupRecord | null {
-  return dataBackups(db, launchId)[0] ?? null;
+  return dataBackups(db, launchId).find((r) => !r.kept) ?? null;
 }
 
 /** The newest backup a node may start from (verified, same genesis, after any upgrade), or null. */
@@ -170,18 +180,20 @@ export function latestRestorable(
  * in the list, which two backups of one height within a second, or a clock
  * set back, would otherwise do.
  */
-function newBackupName(db: ConductorDb, launchId: string, height: number, now = Date.now()): string {
+function newBackupName(db: ConductorDb, launchId: string, height: number, now = Date.now(), prefix = "data"): string {
   const taken = new Set(dataBackups(db, launchId).map((r) => r.name));
   for (let at = now; ; at += 1000) {
     const stamp = new Date(at).toISOString().replace(/[-:]/g, "").replace(/\.\d+Z$/, "Z");
-    const name = `data-${stamp}-h${height}.tar.zst.age`;
+    const name = `${prefix}-${stamp}-h${height}.tar.zst.age`;
     if (!taken.has(name)) return name;
   }
 }
 
+/** Newest first: every kept copy, and the newest DATA_BACKUP_KEEP of the rest. */
 function recordBackup(db: ConductorDb, launchId: string, record: DataBackupRecord): void {
-  const next = [record, ...dataBackups(db, launchId).filter((r) => r.name !== record.name)].slice(0, DATA_BACKUP_KEEP);
-  db.setSetting(historyKey(launchId), JSON.stringify(next));
+  const all = [record, ...dataBackups(db, launchId).filter((r) => r.name !== record.name)];
+  const rolling = new Set(all.filter((r) => !r.kept).slice(0, DATA_BACKUP_KEEP));
+  db.setSetting(historyKey(launchId), JSON.stringify(all.filter((r) => r.kept || rolling.has(r))));
 }
 
 function forgetBackup(db: ConductorDb, launchId: string, name: string): void {
@@ -202,11 +214,87 @@ export async function deleteDataBackup(
   target: SshTarget,
   name: string,
 ): Promise<void> {
-  if (!/^data-[0-9TZ]+-h\d+\.tar\.zst\.age$/.test(name)) throw new Error(`not a chain-data backup name: ${name}`);
+  if (!BACKUP_NAME.test(name)) throw new Error(`not a chain-data backup name: ${name}`);
   const storage = dataBackupStorage(spec, secretsDir);
   if (!storage) throw new Error("this fleet has no backup bucket");
   await removeObject(services, secretsDir, storage, target, name);
   forgetBackup(db, launchId, name);
+}
+
+/** How long a download link works: long enough to resume a large download the next day. */
+export const DOWNLOAD_LINK_SECS = 24 * 3600;
+
+/**
+ * A link that reads one object with no credentials (an S3 presigned GET,
+ * SigV4 in the query), signed here: the conductor holds no S3 client, and a
+ * link needs none. Path style, as the node's tools use with a custom
+ * endpoint. Whoever has the link can read that object until it expires, and
+ * nothing else in the bucket.
+ */
+export function presignGet(
+  s3: Pick<DataBackupStorage, "endpoint" | "bucket" | "region" | "accessKeyId" | "secret">,
+  key: string,
+  expiresSecs: number,
+  now = new Date(),
+): string {
+  const base = new URL(s3.endpoint);
+  const enc = (s: string) => encodeURIComponent(s).replace(/[!'()*]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`);
+  const pathname =
+    base.pathname.replace(/\/+$/, "") + "/" + [s3.bucket, ...key.split("/").filter(Boolean)].map(enc).join("/");
+  const stamp = now.toISOString().replace(/[-:]/g, "").replace(/\.\d+Z$/, "Z");
+  const day = stamp.slice(0, 8);
+  const scope = `${day}/${s3.region}/s3/aws4_request`;
+  const query = [
+    ["X-Amz-Algorithm", "AWS4-HMAC-SHA256"],
+    ["X-Amz-Credential", `${s3.accessKeyId}/${scope}`],
+    ["X-Amz-Date", stamp],
+    ["X-Amz-Expires", String(expiresSecs)],
+    ["X-Amz-SignedHeaders", "host"],
+  ]
+    .map(([k, v]) => `${enc(k!)}=${enc(v!)}`)
+    .join("&");
+  const request = ["GET", pathname, query, `host:${base.host}`, "", "host", "UNSIGNED-PAYLOAD"].join("\n");
+  const toSign = [
+    "AWS4-HMAC-SHA256",
+    stamp,
+    scope,
+    crypto.createHash("sha256").update(request).digest("hex"),
+  ].join("\n");
+  const hmac = (k: crypto.BinaryLike, data: string) => crypto.createHmac("sha256", k).update(data).digest();
+  const signingKey = [day, s3.region, "s3", "aws4_request"].reduce<crypto.BinaryLike>(hmac, `AWS4${s3.secret}`);
+  const signature = crypto.createHmac("sha256", signingKey).update(toSign).digest("hex");
+  return `${base.protocol}//${base.host}${pathname}?${query}&X-Amz-Signature=${signature}`;
+}
+
+export interface DataBackupDownload {
+  name: string;
+  /** reads the encrypted object, with no credentials, until expiresAt */
+  url: string;
+  expiresAt: string;
+  /** sha256 of the encrypted file as it was uploaded, when the record has one */
+  sha256: string | null;
+}
+
+/** A download link for a recorded backup's (encrypted) object. */
+export function dataBackupDownload(
+  db: ConductorDb,
+  launchId: string,
+  spec: LaunchSpec,
+  secretsDir: string,
+  name: string,
+  now = new Date(),
+): DataBackupDownload {
+  if (!BACKUP_NAME.test(name)) throw new Error(`not a chain-data backup name: ${name}`);
+  const record = dataBackups(db, launchId).find((r) => r.name === name);
+  if (!record) throw new Error(`no backup named ${name} is recorded for this fleet`);
+  const storage = dataBackupStorage(spec, secretsDir);
+  if (!storage) throw new Error("this fleet has no backup bucket");
+  return {
+    name,
+    url: presignGet(storage, `${storage.prefix}/${name}`, DOWNLOAD_LINK_SECS, now),
+    expiresAt: new Date(now.getTime() + DOWNLOAD_LINK_SECS * 1000).toISOString(),
+    sha256: record.sha256 ?? null,
+  };
 }
 
 async function removeObject(
@@ -270,6 +358,11 @@ const FAILED_STAGES_FN = `failed_stages() {
   echo "failed stages:\${out:- none reported}" >> $LOG
 }`;
 
+/** The smallest upload part, in MiB (s5cmd holds two in memory). */
+export const MIN_PART_MB = 32;
+/** Parts a data directory's upload is sized for: S3's limit is 10,000, the rest is margin. */
+export const UPLOAD_PARTS = 8000;
+
 /** Upload the backup: data dir → zstd → age → S3, then the manifest and pruning. Detached. */
 export const BACKUP_SCRIPT = `#!/bin/bash
 # sd-data-backup (launcher data-backup op)
@@ -283,11 +376,18 @@ echo $$ > /tmp/sd-backup.pid; echo running > $ST; : > $LOG; rm -f /tmp/sd-backup
 exec 2>>$LOG
 ${FAILED_STAGES_FN}
 S5="s5cmd --endpoint-url $S3_ENDPOINT"
+# S3 takes at most 10,000 parts an object, so 32 MiB parts end at 320 GB and
+# a larger upload fails at its very end. The parts grow with the data
+# directory instead, sized for it to fit in ${UPLOAD_PARTS} of them (the stream is
+# compressed, so it is smaller than the directory); two are held in memory.
+MB=$(du -sm ${NODE_HOME}/data 2>/dev/null | cut -f1)
+PART=$(( \${MB:-0} / ${UPLOAD_PARTS} + 1 )); [ "$PART" -lt ${MIN_PART_MB} ] && PART=${MIN_PART_MB}
+echo "part size $PART MiB for \${MB:-?} MB of data" >> $LOG
 # the hash of exactly what was uploaded: the verify step compares the
 # bucket's copy against it to tell a corrupted upload from a broken stream
 if tar -C ${NODE_HOME} -cf - data | zstd -q -T0 -3 | age -r "$AGE_RECIPIENT" \\
      | tee >(sha256sum | cut -d' ' -f1 > /tmp/sd-backup.sha) \\
-     | $S5 pipe --concurrency 2 --part-size 32 "s3://$S3_BUCKET/$S3_PREFIX/$NAME" >>$LOG 2>&1; then
+     | $S5 pipe --concurrency 2 --part-size $PART "s3://$S3_BUCKET/$S3_PREFIX/$NAME" >>$LOG 2>&1; then
   echo done > $ST
 else
   failed_stages "\${PIPESTATUS[@]}" -- tar zstd age tee s5cmd
@@ -348,10 +448,14 @@ ${S3GET_FN}
 ${FAILED_STAGES_FN}
 if s3get "$S3_PREFIX/$NAME" 2>>$LOG | age -d -i $KEY 2>>$LOG | zstd -dq 2>>$LOG | tar -tf - >/dev/null 2>>$LOG; then
   rm -f $KEY
-  printf '%s' "$MANIFEST" | $S5 pipe "s3://$S3_BUCKET/$S3_PREFIX/latest.json" >>$LOG 2>&1
-  $S5 ls "s3://$S3_BUCKET/$S3_PREFIX/data-*" 2>>$LOG | awk '{print $NF}' | sed 's|.*/||' | sort \\
-    | awk -v k=$KEEP '{a[NR]=$0} END {for (i = 1; i <= NR - k; i++) print a[i]}' \\
-    | while read -r old; do $S5 rm "s3://$S3_BUCKET/$S3_PREFIX/$old" >>$LOG 2>&1; done
+  # a kept copy is not the latest backup and displaces none: the rolling pair
+  # is the data-* objects, and kept copies carry another prefix
+  if [ -z "$KEPT" ]; then
+    printf '%s' "$MANIFEST" | $S5 pipe "s3://$S3_BUCKET/$S3_PREFIX/latest.json" >>$LOG 2>&1
+    $S5 ls "s3://$S3_BUCKET/$S3_PREFIX/data-*" 2>>$LOG | awk '{print $NF}' | sed 's|.*/||' | sort \\
+      | awk -v k=$KEEP '{a[NR]=$0} END {for (i = 1; i <= NR - k; i++) print a[i]}' \\
+      | while read -r old; do $S5 rm "s3://$S3_BUCKET/$S3_PREFIX/$old" >>$LOG 2>&1; done
+  fi
   echo done > $ST
 else
   failed_stages "\${PIPESTATUS[@]}" -- s3get age zstd tar
@@ -430,7 +534,7 @@ async function uploadTextVia(
   }
 }
 
-const TOOLS_PROBE =
+export const TOOLS_PROBE =
   `for t in s5cmd age zstd; do command -v $t >/dev/null || echo "missing $t"; done; ` +
   `grep -q launcher-hold /usr/local/bin/entrypoint_ssh.sh 2>/dev/null || echo "missing hold"`;
 
@@ -653,7 +757,6 @@ export function dataBackupSteps(opId: number, params: DataBackupParams, spec: La
   const p = (s: string) => `op${opId}:${s}`;
   const key = params.source;
   const target = (ctx: StepCtx) => rowTarget(ctx, componentRow(ctx, key));
-  const refreshHold = (ctx: StepCtx) => refreshHoldOn(ctx, target(ctx));
 
   return [
     {
@@ -675,101 +778,186 @@ export function dataBackupSteps(opId: number, params: DataBackupParams, spec: La
         return { height: await nodeHeight(ctx, target(ctx)) };
       },
     },
-    holdStep(p, key),
-    {
-      name: p("upload"),
-      async run(ctx) {
-        const storage = dataBackupStorage(spec, ctx.dirs.secrets)!;
-        let { height } = ctx.output<{ height: number }>(p("prepare"))!;
-        const keys = ctx.output<GenerateKeysOutput>("generate-keys")!;
-        // a copy picked back up (a conductor restart) has no step output yet
-        const pendingRecord = ctx.db.getSetting(`data-backup-pending:${ctx.launchId}`);
-        let name =
-          ctx.output<{ name?: string }>(p("upload"))?.name ??
-          (pendingRecord ? (JSON.parse(pendingRecord) as DataBackupRecord).name : undefined);
-        const state = await scriptState(ctx, target(ctx), "sd-backup");
-        if (!(state.status === "done" || (state.status === "running" && state.alive))) {
-          // a resumed copy (the last one failed and let the node start) must
-          // stop it again: never copy a data directory that is changing. The
-          // node has moved on since prepare (2026-10-12: a resume hours later
-          // copied height 124488 under prepare's 96468; 2026-10-30: a retake
-          // after a failed check recorded prepare's 344998 for later data),
-          // so take the height the hold stopped it at.
-          await ensureHeld(ctx, key);
-          height = (await heldHeight(ctx, target(ctx))) || height;
-          name = newBackupName(ctx.db, ctx.launchId, height);
-          const genesisSha = fleetGenesisSha(ctx.dirs.node);
-          const record: DataBackupRecord = {
-            name,
-            height,
-            takenAt: new Date().toISOString(),
-            from: key,
-            ...(genesisSha ? { genesisSha } : {}),
-          };
-          await uploadText(
-            ctx,
-            target(ctx),
-            "/tmp/sd-backup.env",
-            envFile({
-              ...s3Env(storage),
-              AGE_RECIPIENT: keys.ageRecipient,
-              NAME: name,
-            }),
-          );
-          await uploadText(ctx, target(ctx), "/tmp/sd-backup.sh", BACKUP_SCRIPT);
-          ctx.db.setSetting(`data-backup-pending:${ctx.launchId}`, JSON.stringify(record));
-          await ctx.services.ssh.exec(target(ctx), startScriptCmd("sd-backup"));
-        }
-        const meter = await tarMeter(ctx, () => target(ctx), "sd-backup");
-        const failure =
-          state.status === "done"
-            ? null
-            : await watchScript(ctx, () => target(ctx), "sd-backup", {
-                maxSecs: MAX_COPY_SECS,
-                stallSecs: UPLOAD_STALL_SECS,
-                progressMb: () => meter.sample(),
-                // keep the node held while the copy runs, and say how far it has got
-                tick: async (secs, mb) => {
-                  await refreshHold(ctx).catch(() => undefined);
-                  ctx.db.setFleetOpProgress(opId, {
-                    ...meter.fields(`copying ${key}'s chain data to the bucket`, mb, "waiting on the upload"),
-                    elapsedSeconds: secs,
-                    updatedAt: new Date().toISOString(),
-                  });
-                },
-              });
-        if (failure) {
-          ctx.db.setFleetOpProgress(opId, null);
-          ctx.db.deleteSetting(`data-backup-pending:${ctx.launchId}`);
-          // never leave the node held for a failed copy, unless the copy may
-          // still be reading its data (then the hold runs out by itself)
-          const stopped = await stopScript(ctx, target(ctx), "sd-backup");
-          if (stopped) await ctx.services.ssh.exec(target(ctx), `rm -f ${HOLD_FILE}`).catch(() => undefined);
-          throw new AwaitUser(
-            p("upload"),
-            `the chain-data upload from ${key} failed (${
-              stopped ? "the node is running again" : `the node could not be reached; it starts by itself within ${HOLD_SECS / 60} minutes`
-            }):\n${failure}\n` + "Check the bucket and its credentials (the mesh backup's), then resume to try again.",
-          );
-        }
-        const pending = ctx.db.getSetting(`data-backup-pending:${ctx.launchId}`);
-        if (pending) {
-          // the hash lands a moment after the upload ends (tee's reader)
-          let sha = "";
-          for (let i = 0; i < 5 && !/^[0-9a-f]{64}$/.test(sha); i++) {
-            if (i > 0) await ctx.services.sleep(2000);
-            sha = (await ctx.services.ssh.exec(target(ctx), "cat /tmp/sd-backup.sha 2>/dev/null || true")).stdout.trim();
-          }
-          const record = JSON.parse(pending) as DataBackupRecord;
-          if (/^[0-9a-f]{64}$/.test(sha)) record.sha256 = sha;
-          ctx.db.setSetting(`data-backup-pending:${ctx.launchId}`, JSON.stringify(record));
-        }
-        ctx.db.setFleetOpProgress(opId, null);
-        return { name };
-      },
-    },
+    holdStep(p, () => key),
+    uploadStep(p, () => key, opId, spec, {
+      height: (ctx) => ctx.output<{ height: number }>(p("prepare"))!.height,
+    }),
     // the check keeps the node held and releases it itself (verifyStep)
-    verifyStep(p, key, opId, spec),
+    verifyStep(p, () => key, opId, spec),
+  ];
+}
+
+/** A node's key, known only once the op runs when a step picks it (the pre-upgrade copy). */
+type KeyOf = (ctx: StepCtx) => string;
+
+interface UploadOpts {
+  /** the height the copy holds when the hold did not record one */
+  height: (ctx: StepCtx) => number;
+  /** set to keep the copy outside the rolling pair, with the reason */
+  kept?: (ctx: StepCtx) => string | undefined;
+}
+
+/** Copy the held node's data directory to the bucket; the check follows (verifyStep). */
+function uploadStep(p: (s: string) => string, keyOf: KeyOf, opId: number, spec: LaunchSpec, opts: UploadOpts): StepDef {
+  return {
+    name: p("upload"),
+    async run(ctx) {
+      const key = keyOf(ctx);
+      const target = (c: StepCtx) => rowTarget(c, componentRow(c, key));
+      const refreshHold = (c: StepCtx) => refreshHoldOn(c, target(c));
+      const kept = opts.kept?.(ctx);
+      const storage = dataBackupStorage(spec, ctx.dirs.secrets)!;
+      let height = opts.height(ctx);
+      const keys = ctx.output<GenerateKeysOutput>("generate-keys")!;
+      // a copy picked back up (a conductor restart) has no step output yet
+      const pendingRecord = ctx.db.getSetting(`data-backup-pending:${ctx.launchId}`);
+      let name =
+        ctx.output<{ name?: string }>(p("upload"))?.name ??
+        (pendingRecord ? (JSON.parse(pendingRecord) as DataBackupRecord).name : undefined);
+      const state = await scriptState(ctx, target(ctx), "sd-backup");
+      if (!(state.status === "done" || (state.status === "running" && state.alive))) {
+        // a resumed copy (the last one failed and let the node start) must
+        // stop it again: never copy a data directory that is changing. The
+        // node has moved on since prepare (2026-10-12: a resume hours later
+        // copied height 124488 under prepare's 96468; 2026-10-30: a retake
+        // after a failed check recorded prepare's 344998 for later data),
+        // so take the height the hold stopped it at.
+        await ensureHeld(ctx, key);
+        height = (await heldHeight(ctx, target(ctx))) || height;
+        name = newBackupName(ctx.db, ctx.launchId, height, Date.now(), kept ? KEPT_PREFIX : "data");
+        const genesisSha = fleetGenesisSha(ctx.dirs.node);
+        const record: DataBackupRecord = {
+          name,
+          height,
+          takenAt: new Date().toISOString(),
+          from: key,
+          ...(genesisSha ? { genesisSha } : {}),
+          ...(kept ? { kept } : {}),
+        };
+        await uploadText(
+          ctx,
+          target(ctx),
+          "/tmp/sd-backup.env",
+          envFile({
+            ...s3Env(storage),
+            AGE_RECIPIENT: keys.ageRecipient,
+            NAME: name,
+          }),
+        );
+        await uploadText(ctx, target(ctx), "/tmp/sd-backup.sh", BACKUP_SCRIPT);
+        ctx.db.setSetting(`data-backup-pending:${ctx.launchId}`, JSON.stringify(record));
+        await ctx.services.ssh.exec(target(ctx), startScriptCmd("sd-backup"));
+      }
+      const meter = await tarMeter(ctx, () => target(ctx), "sd-backup");
+      const failure =
+        state.status === "done"
+          ? null
+          : await watchScript(ctx, () => target(ctx), "sd-backup", {
+              maxSecs: MAX_COPY_SECS,
+              stallSecs: UPLOAD_STALL_SECS,
+              progressMb: () => meter.sample(),
+              // keep the node held while the copy runs, and say how far it has got
+              tick: async (secs, mb) => {
+                await refreshHold(ctx).catch(() => undefined);
+                ctx.db.setFleetOpProgress(opId, {
+                  ...meter.fields(`copying ${key}'s chain data to the bucket`, mb, "waiting on the upload"),
+                  elapsedSeconds: secs,
+                  updatedAt: new Date().toISOString(),
+                });
+              },
+            });
+      if (failure) {
+        ctx.db.setFleetOpProgress(opId, null);
+        ctx.db.deleteSetting(`data-backup-pending:${ctx.launchId}`);
+        // never leave the node held for a failed copy, unless the copy may
+        // still be reading its data (then the hold runs out by itself)
+        const stopped = await stopScript(ctx, target(ctx), "sd-backup");
+        if (stopped) await ctx.services.ssh.exec(target(ctx), `rm -f ${HOLD_FILE}`).catch(() => undefined);
+        throw new AwaitUser(
+          p("upload"),
+          `the chain-data upload from ${key} failed (${
+            stopped ? "the node is running again" : `the node could not be reached; it starts by itself within ${HOLD_SECS / 60} minutes`
+          }):\n${failure}\n` + "Check the bucket and its credentials (the mesh backup's), then resume to try again.",
+        );
+      }
+      const pending = ctx.db.getSetting(`data-backup-pending:${ctx.launchId}`);
+      if (pending) {
+        // the hash lands a moment after the upload ends (tee's reader)
+        let sha = "";
+        for (let i = 0; i < 5 && !/^[0-9a-f]{64}$/.test(sha); i++) {
+          if (i > 0) await ctx.services.sleep(2000);
+          sha = (await ctx.services.ssh.exec(target(ctx), "cat /tmp/sd-backup.sha 2>/dev/null || true")).stdout.trim();
+        }
+        const record = JSON.parse(pending) as DataBackupRecord;
+        if (/^[0-9a-f]{64}$/.test(sha)) record.sha256 = sha;
+        ctx.db.setSetting(`data-backup-pending:${ctx.launchId}`, JSON.stringify(record));
+      }
+      ctx.db.setFleetOpProgress(opId, null);
+      return { name };
+    },
+  };
+}
+
+/**
+ * How long the halt upgrade's pick holds its sentry before the copy starts
+ * refreshing the hold itself: the rest of the fleet is swapped and seen
+ * resuming in between. A hold that runs out is harmless there, because the
+ * old binary only halts again at the upgrade height.
+ */
+export const PRE_UPGRADE_HOLD_SECS = 6 * 3600;
+
+/**
+ * The commands that stop a node that has halted for an upgrade under the
+ * launcher hold, one at a time so each can wait for a boot window: the
+ * height it halted below (a halted node answers no status query), the hold,
+ * and the container restart the hold takes effect on.
+ */
+export function haltedHoldCommands(height: number): string[] {
+  return [
+    `echo ${height} > ${HELD_HEIGHT_FILE}`,
+    `echo $(( $(date +%s) + ${PRE_UPGRADE_HOLD_SECS} )) > ${HOLD_FILE}`,
+    "(sleep 1; kill -TERM 1) >/dev/null 2>&1 &",
+  ];
+}
+
+/** Wait for a node restarted under the hold to answer with its node stopped. */
+export async function waitHeld(ctx: StepCtx, key: string): Promise<void> {
+  for (let i = 0; i < 60; i++) {
+    await ctx.services.sleep(5000);
+    if (i % 6 === 5) await refreshSshEndpoints(ctx, [componentRow(ctx, key)]).catch(() => undefined);
+    const target = nodeTarget(ctx, key);
+    const up = await ctx.services.ssh.exec(target, "true", { quick: true }).then(() => true).catch(() => false);
+    if (up && !(await nodeRunning(ctx, target))) return;
+  }
+  throw new Error(`${key} did not come back stopped under the hold within 5 minutes`);
+}
+
+/**
+ * The copy a halt upgrade keeps of the chain's state just before the new
+ * binary runs: hold, upload and check of one sentry the upgrade left on the
+ * old image, as steps of the upgrade op. The copy is recorded as kept (its
+ * own name prefix, outside the rolling pair, never restored automatically)
+ * and the sentry stays held when the check passes: the op swaps its image
+ * and releases it. `source` returns nothing when no copy is taken, and every
+ * step then does nothing.
+ */
+export function preUpgradeCopySteps(
+  p: (s: string) => string,
+  opId: number,
+  spec: LaunchSpec,
+  opts: { source: (ctx: StepCtx) => string | undefined; height: (ctx: StepCtx) => number; kept: (ctx: StepCtx) => string },
+): StepDef[] {
+  const keyOf: KeyOf = (ctx) => opts.source(ctx)!;
+  const optional = (step: StepDef): StepDef => ({
+    ...step,
+    async run(ctx) {
+      return opts.source(ctx) ? step.run(ctx) : { skipped: true };
+    },
+  });
+  return [
+    optional(holdStep(p, keyOf)),
+    optional(uploadStep(p, keyOf, opId, spec, { height: opts.height, kept: opts.kept })),
+    optional(verifyStep(p, keyOf, opId, spec, { partOfOp: true })),
   ];
 }
 
@@ -796,7 +984,15 @@ const VERIFY_INTERRUPTIONS = 3;
  * instead: counted as failures, those cut-short checks deleted two good
  * copies that day.
  */
-function verifyStep(p: (s: string) => string, key: string, opId: number, spec: LaunchSpec): StepDef {
+function verifyStep(
+  p: (s: string) => string,
+  keyOf: KeyOf,
+  opId: number,
+  spec: LaunchSpec,
+  /** partOfOp: the copy is one part of a longer op, which goes on with the
+   *  node still held and closes itself */
+  opts: { partOfOp?: boolean } = {},
+): StepDef {
   const pendingKey = (ctx: StepCtx) => `data-backup-pending:${ctx.launchId}`;
   const attemptsKey = `data-backup-verify-failures:${opId}`;
   const interruptsKey = `data-backup-verify-interruptions:${opId}`;
@@ -804,6 +1000,7 @@ function verifyStep(p: (s: string) => string, key: string, opId: number, spec: L
   return {
     name: p("verify"),
     async run(ctx) {
+      const key = keyOf(ctx);
       const target = () => nodeTarget(ctx, key);
       const storage = dataBackupStorage(spec, ctx.dirs.secrets);
       const identity = ageIdentityAt(ctx.dirs.secrets);
@@ -827,6 +1024,7 @@ function verifyStep(p: (s: string) => string, key: string, opId: number, spec: L
             NAME: record.name,
             MANIFEST: JSON.stringify({ ...record, verified: true }),
             KEEP: String(DATA_BACKUP_KEEP),
+            ...(record.kept ? { KEPT: "1" } : {}),
           }),
         );
         await uploadText(ctx, target(), "/tmp/sd-verify.sh", VERIFY_SCRIPT);
@@ -859,6 +1057,7 @@ function verifyStep(p: (s: string) => string, key: string, opId: number, spec: L
         ctx.db.deleteSetting(pendingKey(ctx));
         ctx.db.deleteSetting(attemptsKey);
         ctx.db.deleteSetting(interruptsKey);
+        if (opts.partOfOp) return { verified: true, name: record.name };
         await releaseNode(ctx, key);
         ctx.db.setFleetOpStatus(opId, "done");
         return { verified: true, name: record.name };
@@ -993,18 +1192,18 @@ async function ensureHeld(ctx: StepCtx, key: string): Promise<void> {
   throw new Error(`${key} did not come back stopped under the hold within 5 minutes`);
 }
 
-function holdStep(p: (s: string) => string, key: string): StepDef {
+function holdStep(p: (s: string) => string, keyOf: KeyOf): StepDef {
   return {
     name: p("hold"),
     async run(ctx) {
-      await ensureHeld(ctx, key);
+      await ensureHeld(ctx, keyOf(ctx));
       return { held: true };
     },
   };
 }
 
 /** Remove the hold and wait for the node: the entrypoint starts it within ~15s. */
-async function releaseNode(ctx: StepCtx, key: string): Promise<void> {
+export async function releaseNode(ctx: StepCtx, key: string): Promise<void> {
   const target = () => nodeTarget(ctx, key);
   await ctx.services.ssh.exec(target(), `rm -f ${HOLD_FILE}`);
   for (let i = 0; i < 36; i++) {
@@ -1160,7 +1359,7 @@ export function dataRestoreSteps(opId: number, params: DataRestoreParams, spec: 
   const p = (s: string) => `op${opId}:${s}`;
   const { key } = params;
   return [
-    holdStep(p, key),
+    holdStep(p, () => key),
     {
       name: p("restore"),
       async run(ctx) {

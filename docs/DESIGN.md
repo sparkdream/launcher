@@ -977,8 +977,10 @@ on devnet in 2026-10). The node image must carry `s5cmd`,
   since restarting it would start nothing); the entrypoint then keeps the node
   stopped until the file is removed or its deadline (30 min, refreshed
   every 15 s during the copy) passes. `upload` streams
-  `tar | zstd | age -r <fleet recipient> | s5cmd pipe` (2 x 32 MB parts in
-  memory, nothing on disk), detached and polled; credentials reach the node
+  `tar | zstd | age -r <fleet recipient> | s5cmd pipe` (2 parts in memory,
+  nothing on disk; a part is 32 MB until the data directory passes 256 GB,
+  then grows with it, because S3 takes at most 10,000 parts an object and
+  an upload past that fails at its very end), detached and polled; credentials reach the node
   only in an uploaded env file the script deletes on start, and a `tee`
   hashes exactly what was uploaded. `release` removes the hold and waits for
   the node. A failed upload removes the hold before it pauses, and a resumed
@@ -1004,6 +1006,23 @@ on devnet in 2026-10). The node image must carry `s5cmd`,
   a missing or empty object refused (4everland can answer a missing key's
   HEAD with length 0). Uploads still use `s5cmd pipe`, which round-trips
   intact.
+- **Kept copies**: a record with `kept` (why it is kept) is outside the
+  rolling pair. Its object is named `kept-<UTC time>-h<height>.tar.zst.age`,
+  so the prune on the node, which lists `data-*`, never sees it, and its
+  check neither writes `latest.json` nor prunes (`KEPT` in the check's env).
+  It is listed with a "kept" tag and its reason, is never what a node starts
+  from (`restoreBlocker`), does not count as the fleet's latest backup, and
+  stays until someone deletes it in the dialog. The one writer is the halt
+  upgrade's pre-upgrade copy (see "Node upgrades").
+- **Download** (a backup's download in the dialog, `GET
+  /api/fleet/:id/data-backups/:name/download`): for a copy kept outside the
+  bucket, which matters most for a kept copy since nothing ever retakes it.
+  The conductor signs a link to the object (an S3 presigned GET, valid 24
+  hours, path style) and the browser or `curl -C -` fetches it from the
+  bucket directly; nothing passes through the conductor or a node. The file
+  is the encrypted upload, so the dialog also shows the recorded sha256 to
+  check it against and the command that unpacks it with the fleet's age key
+  (`secrets/age.txt`, also in a full launcher backup).
 - **Delete** (a backup's delete in the dialog, `DELETE
   /api/fleet/:id/data-backups/:name`): removes the object through a running
   sentry (`s5cmd rm`; the conductor has no S3 client) and drops the record.
@@ -1446,6 +1465,10 @@ retargetable.
   - an initializer that turns on `assume_ssl` under `SPARKDREAM_ASSUME_SSL`.
     TLS ends at Cloudflare or the ingress, which forwards plain HTTP with
     `X-Forwarded-Proto: http`, so stock `force_ssl` would redirect forever;
+  - an initializer and stylesheet that make dark the default color scheme
+    (upstream follows the visitor's system) on a black background. A user's
+    own Appearance preference still wins; `SPARKDREAM_DARK_THEME=false`
+    restores upstream's look;
   - `mastodon-bootstrap`, idempotent setup driven over lease-shell (the image
     runs no sshd).
 
@@ -2085,7 +2108,32 @@ before the swap. It must not set `halt-height` there, because only x/upgrade's
 own halt writes the `upgrade-info.json` the new binary reads to add or remove
 stores, and `halt-height` stops the node earlier in the same block. Scheduling
 the plan stays with the chain's governance; cosmovisor remains a non-goal for
-v1. The
+v1.
+
+**Pre-upgrade copy** (2026-11): the coordinated flow keeps a copy of the
+chain's state from just before the new binary runs, because nothing else
+leads back there once a migration has run and written wrong state (the
+rollback below only covers a binary that never committed a block). When
+every node has halted, `pre-copy-pick` holds one sentry that is not the
+serving one back on the old image under the launcher hold; `halt-clear`,
+`update-all`, `resume-verify` and `rollback` leave it out, so the rest of the
+fleet upgrades and the chain resumes without waiting for the copy. The
+ordinary backup steps then copy and check that sentry's data directory
+(`pre-copy-hold`, `pre-copy-upload`, `pre-copy-verify`), recorded as a *kept*
+backup (see "Chain-data backups and restores"), and `pre-copy-release` swaps
+its image and lets it go; the new binary runs the upgrade from the halted
+state and catches up. The held sentry keeps its halt in force the whole time
+(the plan, or the `halt-height` that `halt-clear` skips on it and
+`pre-copy-release` clears), so a hold that runs out only stops the old binary
+at the same height again and the data cannot move. No copy is taken, and the
+op's log and closing output say why, when the fleet has no backup bucket, no
+sentry besides the serving one, or a node image without the backup tools.
+After a rollback nothing is kept (the chain is on the old binary with that
+same state) and the sentry is released as it is. Aborting the op while the
+copy runs stops the copy and removes the hold; the sentry is then still on
+the old image and needs an upgrade to rejoin.
+
+The
 monitor records each node's running version (RPC `/abci_info`), and the
 dashboard warns on mixed versions lingering past an upgrade or on an
 attempted downgrade.
@@ -2107,6 +2155,23 @@ ends on an error that says what happened, and aborting it dismisses it.
 Seen live 2026-09-30: v1.0.48 reused x/rep param field numbers with new
 types and no migration, so the rolling flow's first sentry died at the
 handshake (`wrong wireType = 0 for field MaxTipsSentPerEpoch`).
+
+**Possible later: a guided network rollback.** The pre-upgrade copy is taken
+and kept, but putting a fleet back on it is still done by hand. An op could
+do it: stop every node, restore the kept copy on each (the restore script
+already keeps a validator's own signing watermark), put the old image back
+and start the nodes with `--unsafe-skip-upgrades <height>` when the halt was
+a plan's. It is not built, for two reasons that the op would have to face
+first. It discards every block produced since the upgrade, which is a
+decision for the chain's community and not something a dashboard button
+should make easy. And it makes every validator sign the discarded heights
+again with different blocks: anyone holding the discarded blocks can submit
+that as double-sign evidence on the restored chain while the evidence is
+within its age limit, and x/slashing tombstones the validator. The chain
+repo's `docs/chain-upgrades.md` ("When an upgrade goes wrong", case 3)
+describes the alternative of restarting from the copy as a new chain, with a
+new chain id. A guided flow would need to offer that choice, and would need
+a fleet with more than one operator to coordinate outside the launcher.
 
 ### Chain reset (day-2)
 

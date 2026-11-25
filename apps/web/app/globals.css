@@ -890,6 +890,13 @@ details.pill[open] > summary { border-color: rgba(109, 106, 248, 0.45); }
 .bk-delete:hover:not(:disabled) { background: rgba(248, 113, 113, 0.1); }
 .bk-delete:disabled { opacity: 0.4; cursor: default; }
 
+/* chain backups dialog: per-backup download */
+.bk-download {
+  font-size: 11px; padding: 2px 8px; border-radius: 6px; cursor: pointer;
+  background: transparent; border: 1px solid rgba(125, 211, 252, 0.25); color: #7dd3fc;
+}
+.bk-download:hover { background: rgba(125, 211, 252, 0.1); color: #7dd3fc; }
+
 /* dialogs (designs 1a-4a): close button and inline warnings */
 .dlg-x {
   width: 30px; height: 30px; border-radius: 8px; border: none; background: transparent;

@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -8,7 +9,7 @@ import { runWithSigner } from "../src/engine.js";
 import { FleetService } from "../src/fleet.js";
 import { buildOpSteps, buildPreLaunchOpSteps } from "../src/fleet-ops.js";
 import { allSteps } from "../src/index.js";
-import { dataBackups } from "../src/data-backup.js";
+import { BACKUP_SCRIPT, dataBackups, lastDataBackup, presignGet, VERIFY_SCRIPT } from "../src/data-backup.js";
 import { setAlertSettings } from "../src/incidents.js";
 import { fakeServices, FakeSigner, type FakeWorld } from "./fakes.js";
 
@@ -330,6 +331,65 @@ describe("taking a chain-data backup", () => {
   }, 300_000);
 });
 
+describe("the upload's part size", () => {
+  // the two lines of the backup script that size the parts, run for a
+  // directory of `mb` MB
+  function partFor(mb: number): number {
+    const lines = BACKUP_SCRIPT.split("\n").filter((l) => l.startsWith("PART="));
+    expect(lines).toHaveLength(1);
+    return Number(execFileSync("bash", ["-c", `MB=${mb}; ${lines[0]}; echo $PART`], { encoding: "utf8" }).trim());
+  }
+
+  it("stays at 32 MiB while the data fits, and grows so no directory needs more than S3's 10,000 parts", () => {
+    expect(partFor(1500)).toBe(32);
+    expect(partFor(200_000)).toBe(32);
+    for (const mb of [400_000, 2_000_000, 20_000_000]) {
+      const part = partFor(mb);
+      expect(part).toBeGreaterThan(32);
+      expect(Math.ceil(mb / part)).toBeLessThanOrEqual(8000);
+    }
+    expect(BACKUP_SCRIPT).toContain("--part-size $PART");
+  });
+});
+
+describe("downloading a backup", () => {
+  it("signs a link the way S3 documents it", () => {
+    // the worked example in the S3 API reference ("Authenticating Requests: Using Query Parameters")
+    const url = presignGet(
+      {
+        endpoint: "https://examplebucket.s3.amazonaws.com",
+        bucket: "test.txt",
+        region: "us-east-1",
+        accessKeyId: "AKIAIOSFODNN7EXAMPLE",
+        secret: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+      },
+      "",
+      86400,
+      new Date("2013-05-24T00:00:00Z"),
+    );
+    expect(url).toContain("X-Amz-Signature=aeeed9bbccd4d02ee5c0109b86d86835f995330da4c265957d157751f604d404");
+  });
+
+  it("gives a link to a recorded backup's object, with the hash to check it against", async () => {
+    const w = await backedUp();
+    const [record] = dataBackups(w.db, "fl");
+    const link = w.fleet.dataBackupDownload(w.db.getLaunch("fl")!, record!.name);
+    const url = new URL(link.url);
+    expect(url.origin + url.pathname).toBe(
+      `https://endpoint.4everland.co/bk/sparkdream-launcher/sparkdream-1/chain-data/${record!.name}`,
+    );
+    expect(url.searchParams.get("X-Amz-Credential")).toMatch(/^AK\/\d{8}\/us-west-2\/s3\/aws4_request$/);
+    expect(url.searchParams.get("X-Amz-Expires")).toBe("86400");
+    expect(url.searchParams.get("X-Amz-Signature")).toMatch(/^[0-9a-f]{64}$/);
+    // the secret itself is nowhere in it
+    expect(link.url).not.toContain(process.env.TEST_DATA_S3_SECRET!);
+    expect(link.sha256).toBe(record!.sha256 ?? null);
+    expect(() => w.fleet.dataBackupDownload(w.db.getLaunch("fl")!, "data-20260101T000000Z-h1.tar.zst.age")).toThrow(/no backup named/);
+    expect(() => w.fleet.dataBackupDownload(w.db.getLaunch("fl")!, "../latest.json")).toThrow(/not a chain-data backup name/);
+    w.db.close();
+  }, 240_000);
+});
+
 describe("checking a backup after its upload", () => {
   it("deletes a backup that does not read back and takes it again", async () => {
     const w = await launched();
@@ -568,5 +628,165 @@ describe("restoring chain data", () => {
     expect(w.services.ssh.restoredFrom.get(id)).toBe(name);
     expect(w.services.ssh.started.has(id)).toBe(true);
     expect(w.services.ssh.holds.has(id)).toBe(false);
+  }, 240_000);
+});
+
+describe("the copy a halt upgrade keeps of the chain's state before it", () => {
+  const image = "sparkdreamnft/sparkdreamd-testnet-ssh:v1.2.0";
+  const nodes = (w: World) => w.db.listFleetComponents("fl").filter((c) => /^(val|sentry)-/.test(c.key));
+  /** Every node on the old binary stops with the plan's line, as x/upgrade prints it. */
+  function planHalts(w: World, plan: string, height: number) {
+    const realLogs = w.services.provider.leaseLogs.bind(w.services.provider);
+    w.services.provider.leaseLogs = async (...args: Parameters<typeof realLogs>) =>
+      `${await realLogs(...args)}ERR UPGRADE "${plan}" NEEDED at height: ${height}: \n`;
+  }
+
+  it("holds one spare sentry back on the old image, copies it, then upgrades it", async () => {
+    const w = await launched();
+    const plan = "phoenix-index";
+    planHalts(w, plan, 10);
+    const opId = w.fleet.requestHaltUpgrade(w.db.getLaunch("fl")!, image, 10, plan);
+
+    const result = await driveOps(w);
+    expect(result.failedStep, w.db.getStep("fl", result.failedStep ?? "")?.error ?? "").toBeUndefined();
+    expect(w.db.listFleetOps("fl").find((o) => o.id === opId)!.status).toBe("done");
+
+    // the spare sentry, never the serving one
+    expect(w.db.stepOutput("fl", `op${opId}:pre-copy-pick`)).toEqual({ source: "sentry-1", height: 9 });
+    const id = sshId(w, "sentry-1");
+    expect(w.services.ssh.containerRestarts.get(sshId(w, "sentry-0"))).toBeUndefined();
+
+    // the copy: the state below the upgrade height, kept, checked, under its own prefix
+    const [record] = dataBackups(w.db, "fl");
+    expect(record).toMatchObject({ from: "sentry-1", height: 9, verified: true });
+    expect(record!.name).toMatch(/^kept-[0-9TZ]+-h9\.tar\.zst\.age$/);
+    expect(record!.kept).toBe(`before the upgrade to ${image} at height 10 ("${plan}")`);
+    expect([...w.services.ssh.s3Objects]).toEqual([`bk/sparkdream-launcher/sparkdream-1/chain-data/${record!.name}`]);
+    // told not to become latest.json nor to prune
+    expect(w.services.ssh.files.get(`${id}|/tmp/sd-verify.env`)).toContain("KEPT=");
+
+    // it was swapped apart from the others, after its copy, and runs again
+    const updates = w.db.stepOutput<{ updated: string[] }>("fl", `op${opId}:update-all`)!.updated;
+    expect(updates).not.toContain("sentry-1");
+    expect(w.db.stepOutput("fl", `op${opId}:pre-copy-release`)).toEqual({ released: true, upgraded: true, copy: record!.name });
+    for (const c of nodes(w)) expect(c.image).toBe(image);
+    expect(w.services.ssh.holds.has(id)).toBe(false);
+    expect(w.services.ssh.started.has(id)).toBe(true);
+    expect(w.db.stepOutput("fl", `op${opId}:finish`)).toMatchObject({ preUpgradeCopy: record!.name });
+    // a plan upgrade never sets halt-height, on the held sentry either
+    expect(w.services.ssh.execLog.filter((e) => e.command.includes("halt-height ="))).toEqual([]);
+    w.db.close();
+  }, 240_000);
+
+  it("with a halt-height upgrade the held sentry keeps its halt until its copy is safe", async () => {
+    const w = await launched();
+    const opId = w.fleet.requestHaltUpgrade(w.db.getLaunch("fl")!, image, 10);
+    const result = await driveOps(w);
+    expect(result.failedStep, w.db.getStep("fl", result.failedStep ?? "")?.error ?? "").toBeUndefined();
+
+    const id = sshId(w, "sentry-1");
+    const sed = w.services.ssh.execLog.filter((e) => e.command.includes("halt-height = 0"));
+    // halt-clear left it alone; pre-copy-release cleared it last, after the upload started
+    expect(sed[sed.length - 1]!.target).toBe(id);
+    const log = w.services.ssh.execLog;
+    const uploadAt = log.findIndex((e) => e.target === id && e.command.includes("bash /tmp/sd-backup.sh"));
+    expect(uploadAt).toBeGreaterThan(-1);
+    const clearedAt = sed.filter((e) => e.target === id).map((e) => log.indexOf(e));
+    expect(clearedAt.length).toBeGreaterThan(0);
+    expect(Math.min(...clearedAt)).toBeGreaterThan(uploadAt);
+
+    expect(dataBackups(w.db, "fl")[0]).toMatchObject({ from: "sentry-1", height: 9, verified: true });
+    expect(dataBackups(w.db, "fl")[0]!.kept).toBe(`before the upgrade to ${image} at height 10`);
+    expect(w.services.ssh.haltedNodes()).toEqual([]);
+    expect(w.services.rpc.chainHalted).toBe(false);
+    for (const c of nodes(w)) expect(c.image).toBe(image);
+    expect(w.services.ssh.started.has(id)).toBe(true);
+    expect(w.db.listFleetOps("fl").find((o) => o.id === opId)!.status).toBe("done");
+    w.db.close();
+  }, 240_000);
+
+  it("is not taken without a sentry to spare, and the upgrade says so and goes on", async () => {
+    const w = await launched(spec(1));
+    const opId = w.fleet.requestHaltUpgrade(w.db.getLaunch("fl")!, image, 10);
+    expect((await driveOps(w)).status).toBe("completed");
+    const pick = w.db.stepOutput<{ skipped?: string }>("fl", `op${opId}:pre-copy-pick`)!;
+    expect(pick.skipped).toContain("a sentry other than the serving one");
+    expect(w.db.stepOutput("fl", `op${opId}:finish`)).toMatchObject({ noPreUpgradeCopy: pick.skipped });
+    expect(dataBackups(w.db, "fl")).toEqual([]);
+    expect(w.services.ssh.holds.size).toBe(0);
+    for (const c of nodes(w)) expect(c.image).toBe(image);
+    w.db.close();
+  }, 240_000);
+
+  it("stays out of the rolling pair, is never what a node starts from, and goes when deleted", async () => {
+    const w = await launched();
+    planHalts(w, "phoenix-index", 10);
+    w.fleet.requestHaltUpgrade(w.db.getLaunch("fl")!, image, 10, "phoenix-index");
+    expect((await driveOps(w)).status).toBe("completed");
+    const kept = dataBackups(w.db, "fl")[0]!.name;
+    expect(lastDataBackup(w.db, "fl")).toBeNull();
+
+    // three backups later the pair has turned over twice and the kept copy is still there
+    for (let i = 0; i < 3; i++) {
+      w.fleet.requestDataBackup(w.db.getLaunch("fl")!);
+      expect((await driveOps(w)).status).toBe("completed");
+    }
+    const records = dataBackups(w.db, "fl");
+    expect(records.filter((r) => !r.kept)).toHaveLength(2);
+    expect(records.filter((r) => r.kept).map((r) => r.name)).toEqual([kept]);
+    expect(lastDataBackup(w.db, "fl")!.name).toBe(records[0]!.name);
+    // the node-side prune lists the rolling prefix only, and a kept copy's check skips it
+    expect(VERIFY_SCRIPT).toContain('if [ -z "$KEPT" ]; then');
+    expect(VERIFY_SCRIPT).toMatch(/ls "s3:\/\/\$S3_BUCKET\/\$S3_PREFIX\/data-\*"/);
+
+    // the dashboard shows it as kept and not restorable
+    const view = (await w.fleet.fleetForOwner("akash1owner")).fleets.find((f) => f.launchId === "fl")!.dataBackups!.backups;
+    const shown = view.find((b) => b.name === kept)!;
+    expect(shown.kept).toContain("before the upgrade to");
+    expect(shown.blocker).toContain("not to start a node from");
+    expect(() => w.fleet.requestDataRestore(w.db.getLaunch("fl")!, row(w, "sentry-1"), kept)).toThrow(/not to start a node from/);
+
+    await w.fleet.deleteDataBackup(w.db.getLaunch("fl")!, kept);
+    expect(dataBackups(w.db, "fl").some((r) => r.name === kept)).toBe(false);
+    expect([...w.services.ssh.s3Objects].some((o) => o.endsWith(kept))).toBe(false);
+    w.db.close();
+  }, 480_000);
+
+  it("after a rollback keeps nothing and lets the held sentry go on the old image", async () => {
+    const w = await launched();
+    const was = new Map(nodes(w).map((c) => [c.key, c.image]));
+    // the new binary dies at the handshake on every boot
+    const onNew = new Set<string>();
+    const realStatus = w.services.rpc.status.bind(w.services.rpc);
+    w.services.rpc.status = async (url: string) => {
+      if (onNew.size > 0) throw new Error("fetch failed");
+      return realStatus(url);
+    };
+    const realLogs = w.services.provider.leaseLogs.bind(w.services.provider);
+    w.services.provider.leaseLogs = async (...args: Parameters<typeof realLogs>) =>
+      onNew.has(args[2])
+        ? "Error: error during handshake: error on replay: collections: encoding error: value " +
+          "decode: proto: wrong wireType = 0 for field MaxTipsSentPerEpoch\n"
+        : realLogs(...args);
+    const realPush = w.services.provider.sendManifest.bind(w.services.provider);
+    w.services.provider.sendManifest = async (...args: Parameters<typeof realPush>) => {
+      await realPush(...args);
+      if (args[3]?.includes(image)) onNew.add(args[2]);
+      else onNew.delete(args[2]);
+    };
+    const opId = w.fleet.requestHaltUpgrade(w.db.getLaunch("fl")!, image, 10);
+    const result = await driveOps(w);
+    expect(result.failedStep).toBe(`op${opId}:finish`);
+    expect(w.db.getStep("fl", `op${opId}:finish`)!.error).toContain("rolled back");
+
+    expect(w.db.stepOutput("fl", `op${opId}:pre-copy-upload`)).toEqual({ skipped: true });
+    expect(w.db.stepOutput("fl", `op${opId}:pre-copy-release`)).toEqual({ released: true, upgraded: false });
+    expect(dataBackups(w.db, "fl")).toEqual([]);
+    const id = sshId(w, "sentry-1");
+    expect(w.services.ssh.holds.has(id)).toBe(false);
+    expect(w.services.ssh.started.has(id)).toBe(true);
+    expect(w.services.ssh.haltedNodes()).toEqual([]);
+    for (const c of nodes(w)) expect(c.image).toBe(was.get(c.key));
+    w.db.close();
   }, 240_000);
 });

@@ -302,7 +302,9 @@ import {
   latestRestorable,
   lastDataBreak,
   deleteDataBackup,
+  dataBackupDownload,
   abandonBackupCmd,
+  type DataBackupDownload,
   type DataBackupParams,
   type DataRestoreParams,
   type DataBackupRecord,
@@ -1178,6 +1180,8 @@ export class FleetService {
                   takenAt: b.takenAt,
                   from: b.from,
                   verified: b.verified === true,
+                  // why it is kept outside the rolling pair (a pre-upgrade copy), or null
+                  kept: b.kept ?? null,
                   blocker: restoreBlocker(this.db, launch.id, launchDirs(this.workRoot, launch.id).node, b),
                 })),
                 ...(await this.backupStanding(launch).catch(() => ({}))),
@@ -4285,6 +4289,14 @@ export class FleetService {
   }
 
   /**
+   * A link to download a recorded backup's encrypted file straight from the
+   * bucket (the chain backups dialog's download), for a copy kept elsewhere.
+   */
+  dataBackupDownload(launch: LaunchRow, name: string): DataBackupDownload {
+    return dataBackupDownload(this.db, launch.id, this.spec(launch), launchDirs(this.workRoot, launch.id).secrets, name);
+  }
+
+  /**
    * Delete a recorded backup from the bucket and the fleet's list (the
    * chain backups dialog's delete). The bucket is reached through a running
    * sentry, which has the backup tools.
@@ -4347,7 +4359,8 @@ export class FleetService {
     const source = this.backupSourceFor(launchId, { auto: true });
     if (!source || source.key === servingSentry(this.db, launchId)) return false;
     // a backup that never passed its check does not count as taken
-    const last = dataBackups(this.db, launchId).find((r) => r.verified);
+    // (nor does a kept pre-upgrade copy: no node starts from it)
+    const last = dataBackups(this.db, launchId).find((r) => r.verified && !r.kept);
     const every = schedule === "daily" ? 86_400_000 : 7 * 86_400_000;
     // a failed attempt waits a full interval too, rather than retrying every minute
     const lastAttempt = this.db
@@ -5408,6 +5421,29 @@ export class FleetService {
         const note =
           `${key} could not be reached to stop the backup (${e instanceof Error ? e.message : String(e)}): ` +
           "if it was held, its node starts by itself within 30 minutes";
+        warning = warning ? `${warning}; ${note}` : note;
+      }
+    }
+    // the same for a halt upgrade abandoned while it copies the sentry it
+    // held back: stop the copy and let the node start. It is still on the
+    // old image, so it halts at the upgrade height again until it is upgraded
+    if (op.kind === "halt-upgrade") {
+      const key = this.db.stepOutput<{ source?: string }>(launch.id, `op${opId}:pre-copy-pick`)?.source;
+      const released = this.db.stepOutput<{ released?: boolean }>(launch.id, `op${opId}:pre-copy-release`)?.released;
+      const row = key ? this.db.listFleetComponents(launch.id).find((c) => c.key === key) : undefined;
+      if (key && row && !released) {
+        this.db.setFleetOpProgress(opId, null);
+        this.db.deleteSetting(`data-backup-pending:${launch.id}`);
+        const note = await this.services.ssh
+          .exec(this.sshTargetFor(launch, row), abandonBackupCmd())
+          .then(
+            () =>
+              `${key} was held back on the old image for the pre-upgrade copy and has been let go: ` +
+              "upgrade it to the new image to bring it back to the chain",
+            (e) =>
+              `${key} was held back for the pre-upgrade copy and could not be reached to let it go ` +
+              `(${e instanceof Error ? e.message : String(e)}): it stays on the old image, upgrade it to bring it back`,
+          );
         warning = warning ? `${warning}; ${note}` : note;
       }
     }

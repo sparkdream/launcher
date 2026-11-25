@@ -494,7 +494,8 @@ export interface FleetSummary {
       /** the sentry a backup started now would copy */
       sourceNow: string | null;
       /** verified: read back and unpacked after the upload (backups before 2026-10-05 never were) */
-      backups: Array<{ name: string; height: number; takenAt: string; from: string; verified: boolean; blocker: string | null }>;
+      /** kept: why the copy is outside the rolling pair (a pre-upgrade copy), or null */
+      backups: Array<{ name: string; height: number; takenAt: string; from: string; verified: boolean; kept?: string | null; blocker: string | null }>;
       /** no usable backup: what a moved or added node replays from block 1 */
       scratchSync?: { blocks: number; blocksPerSecond: number; hours: number; reason: string };
       /** age in days of the latest usable backup */
@@ -999,6 +1000,13 @@ export async function postDataBackup(
       body: JSON.stringify(settings),
     }),
   );
+}
+/** A link that downloads a recorded chain-data backup's encrypted file from the bucket (no credentials, works until expiresAt). */
+export async function getDataBackupDownload(
+  launchId: string,
+  name: string,
+): Promise<{ name: string; url: string; expiresAt: string; sha256: string | null }> {
+  return json(await afetch(`/api/fleet/${launchId}/data-backups/${encodeURIComponent(name)}/download`));
 }
 /** Delete a recorded chain-data backup from the bucket and the fleet's list. */
 export async function deleteDataBackup(launchId: string, name: string): Promise<{ status: string }> {

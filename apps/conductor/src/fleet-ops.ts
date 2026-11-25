@@ -81,9 +81,16 @@ import { disableNodeCmd, meshKeyState, parseMeshKeys, pinnedOpKeys, sweepMeshStr
 import { meshBackupSteps } from "./mesh-backup.js";
 import { addSentrySteps, type AddSentryParams } from "./add-sentry.js";
 import {
+  backupSource,
   dataBackupSteps,
+  dataBackupStorage,
   dataRestoreSteps,
+  haltedHoldCommands,
+  preUpgradeCopySteps,
+  releaseNode,
   restoreChainData,
+  TOOLS_PROBE,
+  waitHeld,
   type DataBackupParams,
   type DataRestoreParams,
 } from "./data-backup.js";
@@ -4217,6 +4224,16 @@ function restoreSpecImages(
  * With `params.planName` the halt is the chain's own: an x/upgrade plan of
  * that name stops every node at H, and the op only waits for it, swaps and
  * verifies.
+ *
+ * The pre-upgrade copy. Once every node has halted, one sentry that is not
+ * the serving one is held back on the old image, and its data directory (the
+ * chain's state at H-1) is copied to the backup bucket as a kept backup
+ * while the rest of the fleet upgrades and resumes: the chain is halted no
+ * longer for it. The sentry is upgraded once its copy has passed its check.
+ * This copy is the only way back to the state before a migration that ran
+ * and wrote wrong state; the rollback step below only covers a new binary
+ * that never committed a block. Without a backup bucket, a spare sentry or
+ * the backup tools in the node image, no copy is taken and the op says why.
  */
 export function haltUpgradeSteps(
   opId: number,
@@ -4230,6 +4247,15 @@ export function haltUpgradeSteps(
     (ctx.db.listFleetComponents(ctx.launchId) as FleetComponentRow[]).filter(
       (c) => c.state === "active" && /^(val|sentry)-/.test(c.key),
     );
+  // the sentry held back for the pre-upgrade copy, when one is taken
+  const copySource = (ctx: StepCtx) =>
+    ctx.output<{ source?: string }>(p("pre-copy-pick"))?.source;
+  // every node the swap, the resume check and the rollback act on
+  const swapRows = (ctx: StepCtx) => nodeRows(ctx).filter((r) => r.key !== copySource(ctx));
+  const rolledBack = (ctx: StepCtx) =>
+    ctx.output<{ rolledBack?: boolean }>(p("rollback"))?.rolledBack === true;
+  const HALT_SED = (height: number) =>
+    `sed -i 's|^halt-height =.*|halt-height = ${height}|' ${NODE_HOME}/config/app.toml`;
 
   return [
     {
@@ -4301,6 +4327,40 @@ export function haltUpgradeSteps(
       },
     },
     {
+      name: p("pre-copy-pick"),
+      async run(ctx): Promise<{ source?: string; height?: number; skipped?: string }> {
+        const skip = (why: string) => {
+          ctx.log(`no pre-upgrade copy of the chain data: ${why}`);
+          return { skipped: why };
+        };
+        if (!dataBackupStorage(spec, ctx.dirs.secrets)) {
+          return skip("this fleet has no backup bucket (turn on the mesh backup; chain data goes to the same one)");
+        }
+        // never the serving sentry: it carries the public endpoints and the
+        // RPC the resume check reads
+        const serving = servingSentry(ctx.db, ctx.launchId);
+        const source = backupSource(nodeRows(ctx), serving);
+        if (!source || source.key === serving) {
+          return skip("it needs a sentry other than the serving one to hold back while the others upgrade");
+        }
+        const missing = (await execOnHaltingNode(ctx, source, TOOLS_PROBE)).trim();
+        if (missing) {
+          return skip(`${source.key}'s node image has no ${missing.split("\n").join(", ")}`);
+        }
+        const pid1 = (await execOnHaltingNode(ctx, source, "cat /proc/1/comm 2>/dev/null || true")).trim();
+        if (pid1 === "tail") return skip(`${source.key} runs in wait mode, where the launcher hold cannot stop it`);
+        // The source keeps the old image, and its halt (the plan, or the
+        // halt-height that halt-clear leaves set on it) stays in force: should
+        // the hold ever run out, the old binary stops at the same height
+        // again and the data stays what it was.
+        const height = params.haltHeight - 1;
+        for (const command of haltedHoldCommands(height)) await execOnHaltingNode(ctx, source, command);
+        await waitHeld(ctx, source.key);
+        ctx.log(`${source.key}: held on the old image for the pre-upgrade copy (height ${height})`);
+        return { source: source.key, height };
+      },
+    },
+    {
       name: p("halt-clear"),
       async run(ctx) {
         // a plan upgrade never set it
@@ -4309,12 +4369,10 @@ export function haltUpgradeSteps(
         // binary comes up and halts again immediately. Every node is crash
         // looping by now, so this has to wait for a boot window rather than
         // assume SSH answers on the first try.
-        for (const row of nodeRows(ctx)) {
-          await execOnHaltingNode(
-            ctx,
-            row,
-            `sed -i 's|^halt-height =.*|halt-height = 0|' ${NODE_HOME}/config/app.toml`,
-          );
+        // (not on the sentry held for the pre-upgrade copy: pre-copy-release
+        // clears it there, once the copy is safe)
+        for (const row of swapRows(ctx)) {
+          await execOnHaltingNode(ctx, row, HALT_SED(0));
         }
         return { cleared: true };
       },
@@ -4324,7 +4382,7 @@ export function haltUpgradeSteps(
       async run(ctx) {
         const updated = await swapNodeImages(
           ctx,
-          nodeRows(ctx),
+          swapRows(ctx),
           () => params.image,
           p("update-all"),
           async (owner) => {
@@ -4356,7 +4414,7 @@ export function haltUpgradeSteps(
         // every minute ends a hopeless wait early
         const incompatible = async (): Promise<string | undefined> => {
           const cert = loadCert(ctx);
-          for (const row of nodeRows(ctx)) {
+          for (const row of swapRows(ctx)) {
             try {
               const logs = await ctx.services.provider.leaseLogs(
                 cert, row.host_uri, row.dseq, 1, 1, HALT_LOG_TAIL,
@@ -4371,7 +4429,7 @@ export function haltUpgradeSteps(
         };
         for (let i = 0; i < 240; i++) {
           try {
-            const height = await sentryRpcHeight(ctx);
+            const height = await sentryRpcHeight(ctx, copySource(ctx));
             if (height !== undefined) highest = Math.max(highest, height);
             if (height !== undefined && height > params.haltHeight) {
               return { resumedAt: height };
@@ -4404,8 +4462,9 @@ export function haltUpgradeSteps(
         if (!verify?.reason) return { skipped: true };
         // the new binary never committed a block (the head stayed below the
         // halt height), and halt-clear already reset the setting, so the old
-        // binary picks the chain up exactly where it halted
-        const rows = nodeRows(ctx);
+        // binary picks the chain up exactly where it halted. (The sentry held
+        // for the pre-upgrade copy never left the old image.)
+        const rows = swapRows(ctx);
         const fallback = params.previousSpecImages?.sparkdreamd;
         const target = (row: FleetComponentRow) => params.previous?.[row.key] ?? fallback;
         const missing = rows.filter((r) => !target(r) || target(r) === params.image);
@@ -4427,7 +4486,7 @@ export function haltUpgradeSteps(
         for (let i = 0; i < 120 && resumedAt === undefined && !params.planName; i++) {
           if (i > 0) await ctx.services.sleep(5000);
           try {
-            const h = await sentryRpcHeight(ctx);
+            const h = await sentryRpcHeight(ctx, copySource(ctx));
             if (h !== undefined && h >= params.haltHeight) resumedAt = h;
           } catch {
             // restarting on the old image
@@ -4438,6 +4497,44 @@ export function haltUpgradeSteps(
           to: [...new Set(rows.map((r) => target(r)!))].join(", "),
           reason: verify.reason,
           ...(resumedAt !== undefined ? { resumedAt } : {}),
+        };
+      },
+    },
+    // The chain runs again by now. The copy of its state before the upgrade
+    // is taken from the sentry held back for it, which nothing has touched
+    // since the halt. After a rollback there is nothing to keep: the chain
+    // is on the old binary with that same state.
+    ...preUpgradeCopySteps((s) => p(`pre-copy-${s}`), opId, spec, {
+      source: (ctx) => (rolledBack(ctx) ? undefined : copySource(ctx)),
+      height: () => params.haltHeight - 1,
+      kept: () =>
+        `before the upgrade to ${params.image} at height ${params.haltHeight}` +
+        (params.planName ? ` ("${params.planName}")` : ""),
+    }),
+    {
+      name: p("pre-copy-release"),
+      async run(ctx) {
+        const key = copySource(ctx);
+        if (!key) return { skipped: true };
+        const row = nodeRows(ctx).find((r) => r.key === key);
+        if (!row) return { skipped: true };
+        // held, so its shell answers: the halt-height halt-clear left on it
+        if (!params.planName) await ctx.services.ssh.exec(rowTarget(ctx, row), HALT_SED(0));
+        if (rolledBack(ctx)) {
+          // back with the others on the old image, where it already is
+          await releaseNode(ctx, key).catch((e) => ctx.log(`${key}: ${e instanceof Error ? e.message : e}`));
+          return { released: true, upgraded: false };
+        }
+        // the hold file is in the node home, so the new container comes up
+        // held too; releasing it starts the new binary, which runs the
+        // upgrade from the halted state and catches up with the chain
+        await swapNodeImages(ctx, [row], () => params.image, p("pre-copy-release"), async () => []);
+        await waitHeld(ctx, key);
+        await releaseNode(ctx, key);
+        return {
+          released: true,
+          upgraded: true,
+          copy: ctx.output<{ name?: string }>(p("pre-copy-verify"))?.name,
         };
       },
     },
@@ -4463,7 +4560,13 @@ export function haltUpgradeSteps(
           );
         }
         ctx.db.setFleetOpStatus(opId, "done");
-        return { resumedAt: ctx.output<{ resumedAt?: number }>(p("resume-verify"))?.resumedAt };
+        const pick = ctx.output<{ skipped?: string }>(p("pre-copy-pick"));
+        const copy = ctx.output<{ copy?: string }>(p("pre-copy-release"))?.copy;
+        return {
+          resumedAt: ctx.output<{ resumedAt?: number }>(p("resume-verify"))?.resumedAt,
+          ...(copy ? { preUpgradeCopy: copy } : {}),
+          ...(pick?.skipped ? { noPreUpgradeCopy: pick.skipped } : {}),
+        };
       },
     },
   ];
