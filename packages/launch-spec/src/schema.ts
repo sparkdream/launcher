@@ -843,6 +843,15 @@ export const launchSpecSchema = z.object({
       frontend: componentToggle.extend({
         prover: frontendProver.optional(),
         imageUploads: frontendImageUploads.optional(),
+        /** Public address of the status.json the chain's off-fleet archive
+         *  mirror publishes (archive-mirror.sh in the chain repo), with
+         *  rebuild-status.json beside it. The mirror runs outside the fleet,
+         *  so the launcher cannot work this out. Rendered as
+         *  ARCHIVE_MIRROR_STATUS_URL; unset, the UI shows no mirror card. */
+        archiveMirrorStatusUrl: z
+          .string()
+          .regex(/^https:\/\/[^\s/]+\/\S*\.json$/, "an https URL of a .json file")
+          .optional(),
       }),
       hub: componentToggle,
       relayer: relayerComponent.optional(),

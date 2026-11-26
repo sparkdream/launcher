@@ -76,6 +76,10 @@ function render(input: RenderInput) {
   if (prover?.assetsUrl) env.push(`ZK_ASSETS_URL=${prover.assetsUrl}`);
   if (prover?.version) env.push(`ZK_VERSION=${prover.version}`);
   if (prover?.digests) env.push(`ZK_DIGESTS=${JSON.stringify(prover.digests)}`);
+  // the archive mirror runs outside the fleet and publishes its status to a
+  // bucket of its operator's: the status page reads it from here
+  const mirrorStatus = spec.topology.components.frontend.archiveMirrorStatusUrl;
+  if (mirrorStatus) env.push(`ARCHIVE_MIRROR_STATUS_URL=${mirrorStatus}`);
   // member image uploads: the bucket they are stored in, and the scanner
   // pre-check every image must pass first (validate-spec requires the scanner)
   const uploads = spec.topology.components.frontend.imageUploads;

@@ -354,6 +354,12 @@ topology:
       # four; needs version). Unset, the UI follows the node's version and
       # trusts that release's own manifest.
       # prover: { version: v1.0.53, digests: { shield.wasm: <sha256>, ... } }
+      # optional archive mirror card on the UI's status page
+      # (ARCHIVE_MIRROR_STATUS_URL): the public address of the status.json
+      # the chain's off-fleet archive mirror publishes (archive-mirror.sh in
+      # the chain repo), with rebuild-status.json beside it. On a running
+      # fleet, upgrade the frontend after adding this.
+      # archiveMirrorStatusUrl: https://my-bucket.4everbucket.com/mirror/<chain id>/status.json
       # optional member image uploads (IMAGE_S3_* / IMAGE_PUBLIC_BASE /
       # IMAGE_PRECHECK_*): the UI stores a member's picture in this bucket
       # once the fleet's scanner has cleared it, so it needs the scanner
