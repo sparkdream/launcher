@@ -2,7 +2,8 @@ import Fastify, { type FastifyInstance } from "fastify";
 import websocket from "@fastify/websocket";
 import fs from "node:fs";
 import path from "node:path";
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
+import { Readable } from "node:stream";
 import {
   chainId,
   checkSpec,
@@ -80,7 +81,7 @@ import { joinSpecFromBundle } from "./join-prefill.js";
 import { estimateLaunchCost } from "./estimate.js";
 import { feeConfig } from "./fee.js";
 import type { Services } from "./services.js";
-import { autoRestoreEnabled } from "./data-backup.js";
+import { autoRestoreEnabled, s3ObjectSize, s3ObjectStream } from "./data-backup.js";
 import { mastodonAutoRestore } from "./mastodon-backup.js";
 import { publicAlertSettings, setAlertSettings, type AlertSettings } from "./incidents.js";
 import { setUnattendedSettings, UNATTENDED_FEE_DENOM } from "./unattended.js";
@@ -215,7 +216,9 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
       }
     });
     app.addHook("preHandler", async (req, reply) => {
-      if (!req.url.startsWith("/api") || req.url.startsWith("/api/auth/")) return;
+      // a download is opened by the browser itself, which sends no session:
+      // its ticket, handed out to a session that owns the launch, stands in
+      if (!req.url.startsWith("/api") || req.url.startsWith("/api/auth/") || req.url.startsWith("/api/download/")) return;
       const owner = sessionOwner(req as any);
       if (!owner) return reply.status(401).send({ error: "wallet session required" });
       (req as any).owner = owner;
@@ -1879,6 +1882,8 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
     }
   });
 
+  /** Backup files a browser may fetch through the launcher, by ticket (in memory: a restart ends them). */
+  const downloads = new Map<string, { launchId: string; key: string; file: string; expires: number }>();
   // Mastodon backups (mastodon-backup.ts): back up now, schedule, bucket,
   // restore in place
   app.post("/api/fleet/:launchId/mastodon-backup", async (req, reply) => {
@@ -1940,6 +1945,49 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
     } catch (e) {
       return reply.status(409).send({ error: String(e instanceof Error ? e.message : e) });
     }
+  });
+  app.get("/api/fleet/:launchId/mastodon-backups/:name/download", async (req, reply) => {
+    const { launchId, name } = req.params as { launchId: string; name: string };
+    const launch = deps.db.getLaunch(launchId);
+    if (!launch) return reply.status(404).send({ error: "launch not found" });
+    if (denyForeign(req, reply, launch)) return;
+    try {
+      const links = fleet.mastodonBackupDownload(launch, name);
+      const expires = Date.parse(links.expiresAt);
+      for (const [t, d] of downloads) if (d.expires < Date.now()) downloads.delete(t);
+      return {
+        ...links,
+        files: links.files.map(({ key, ...f }) => {
+          const ticket = randomBytes(24).toString("hex");
+          downloads.set(ticket, { launchId, key, file: f.file, expires });
+          // saveUrl: the same file through the launcher, which picks up
+          // where the bucket cuts a response short
+          return { ...f, saveUrl: `/api/download/${ticket}` };
+        }),
+      };
+    } catch (e) {
+      return reply.status(409).send({ error: String(e instanceof Error ? e.message : e) });
+    }
+  });
+  app.get("/api/download/:ticket", async (req, reply) => {
+    const d = downloads.get((req.params as { ticket: string }).ticket);
+    const launch = d && d.expires > Date.now() ? deps.db.getLaunch(d.launchId) : undefined;
+    if (!d || !launch) return reply.status(404).send({ error: "this download link has expired: ask for a new one in the backups dialog" });
+    const storage = fleet.mastodonBackupBucket(launch);
+    if (!storage) return reply.status(409).send({ error: "Mastodon has no backup bucket" });
+    let size: number;
+    try {
+      size = await s3ObjectSize(storage, d.key);
+    } catch (e) {
+      return reply.status(502).send({ error: String(e instanceof Error ? e.message : e) });
+    }
+    const body = Readable.from(s3ObjectStream(storage, d.key, size));
+    body.on("error", (e) => app.log.warn(`download of ${d.file}: ${String(e instanceof Error ? e.message : e)}`));
+    return reply
+      .type("application/octet-stream")
+      .header("content-length", size)
+      .header("content-disposition", `attachment; filename="${d.file}"`)
+      .send(body);
   });
   app.delete("/api/fleet/:launchId/mastodon-backups/:name", async (req, reply) => {
     const { launchId, name } = req.params as { launchId: string; name: string };

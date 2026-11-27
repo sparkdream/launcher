@@ -1052,6 +1052,13 @@ export async function postMastodonBackupStorage(
   );
 }
 /** Delete a recorded Mastodon backup from the bucket and the fleet's list. */
+/** Links that download a recorded Mastodon backup's two encrypted files from the bucket (no credentials, work until expiresAt). */
+export async function getMastodonBackupDownload(
+  launchId: string,
+  name: string,
+): Promise<{ name: string; expiresAt: string; files: Array<{ file: string; url: string; saveUrl: string; sha256: string | null; bytes: number | null }> }> {
+  return json(await afetch(`/api/fleet/${launchId}/mastodon-backups/${encodeURIComponent(name)}/download`));
+}
 export async function deleteMastodonBackup(launchId: string, name: string): Promise<{ status: string }> {
   return json(await afetch(`/api/fleet/${launchId}/mastodon-backups/${encodeURIComponent(name)}`, { method: "DELETE" }));
 }

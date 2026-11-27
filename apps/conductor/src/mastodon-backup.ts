@@ -1,10 +1,12 @@
 import { chainId, isServicesFleet, type LaunchSpec } from "@sparkdream/launch-spec";
 import type { ConductorDb } from "./db.js";
 import {
+  DOWNLOAD_LINK_SECS,
   MAX_COPY_SECS,
   S3GET_FN,
   UPLOAD_STALL_SECS,
   envFile,
+  presignGet,
   s3Env,
   scriptStateVia,
   startScriptCmd,
@@ -126,6 +128,58 @@ export function dropPendingMastodonBackup(db: ConductorDb, launchId: string): vo
 }
 
 export const isMastodonBackupName = (name: string) => /^mastodon-[0-9TZ]+$/.test(name);
+
+export interface MastodonBackupDownload {
+  name: string;
+  expiresAt: string;
+  /** the backup's two encrypted objects: each link reads its one file, with
+   *  no credentials, until expiresAt */
+  files: Array<{
+    /** what to save it as: the backup's name, then db.dump.age or media.tar.age */
+    file: string;
+    /** the object's key in the bucket */
+    key: string;
+    url: string;
+    /** as the instance uploaded it, when the record has them */
+    sha256: string | null;
+    bytes: number | null;
+  }>;
+}
+
+/**
+ * Download links for a recorded backup's two (encrypted) objects, for a
+ * copy kept outside the bucket: signed here, fetched from the bucket by the
+ * browser or curl, so nothing passes through the launcher or the instance.
+ */
+export function mastodonBackupDownload(
+  db: ConductorDb,
+  launchId: string,
+  spec: LaunchSpec,
+  secretsDir: string,
+  name: string,
+  now = new Date(),
+): MastodonBackupDownload {
+  if (!isMastodonBackupName(name)) throw new Error(`not a Mastodon backup name: ${name}`);
+  const record = mastodonBackups(db, launchId).find((r) => r.name === name);
+  if (!record) throw new Error(`no Mastodon backup named ${name} is recorded for this fleet`);
+  const storage = mastodonBackupStorage(spec, secretsDir);
+  if (!storage) throw new Error("Mastodon has no backup bucket");
+  const file = (object: string, sha256?: string, bytes?: number) => ({
+    file: `${name}.${object}`,
+    key: `${storage.prefix}/${name}/${object}`,
+    url: presignGet(storage, `${storage.prefix}/${name}/${object}`, DOWNLOAD_LINK_SECS, now),
+    sha256: sha256 ?? null,
+    bytes: bytes ?? null,
+  });
+  return {
+    name,
+    expiresAt: new Date(now.getTime() + DOWNLOAD_LINK_SECS * 1000).toISOString(),
+    files: [
+      file("db.dump.age", record.dbSha256, record.dbBytes),
+      file("media.tar.age", record.mediaSha256, record.mediaBytes),
+    ],
+  };
+}
 
 /** A way to run a shell command in one of the instance's containers. */
 export type Shell = (service: string, script: string, timeoutMs?: number) => Promise<string>;

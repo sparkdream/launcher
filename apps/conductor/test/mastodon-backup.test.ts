@@ -337,6 +337,29 @@ describe("restoring a Mastodon backup", () => {
     expect(w.db.stepOutput<any>(w.id, `op${opId}:restore`)).toMatchObject({ restoredFrom: backup.bucket.name, accounts: 1 });
   }, 180_000);
 
+  it("gives a link to each of a backup's two files, with the hash and size to check them against", async () => {
+    const w = await launched(chainSpec());
+    await backUp(w);
+    const [record] = mastodonBackups(w.db, w.id);
+    const link = w.fleet.mastodonBackupDownload(launchRow(w), record!.name);
+    expect(link.files.map((f) => f.file)).toEqual([`${record!.name}.db.dump.age`, `${record!.name}.media.tar.age`]);
+    const prefix = `https://endpoint.4everland.co/meshbk/sparkdream-launcher/${chainId(chainSpec())}/mastodon/${record!.name}`;
+    expect(link.files.map((f) => new URL(f.url).origin + new URL(f.url).pathname)).toEqual([
+      `${prefix}/db.dump.age`,
+      `${prefix}/media.tar.age`,
+    ]);
+    for (const f of link.files) {
+      expect(new URL(f.url).searchParams.get("X-Amz-Expires")).toBe("86400");
+      expect(new URL(f.url).searchParams.get("X-Amz-Signature")).toMatch(/^[0-9a-f]{64}$/);
+      // the secret itself is nowhere in it
+      expect(f.url).not.toContain(process.env.TEST_MASTO_S3_SECRET!);
+    }
+    expect(link.files.map((f) => f.sha256)).toEqual([record!.dbSha256 ?? null, record!.mediaSha256 ?? null]);
+    expect(link.files.map((f) => f.bytes)).toEqual([record!.dbBytes ?? null, record!.mediaBytes ?? null]);
+    expect(() => w.fleet.mastodonBackupDownload(launchRow(w), "mastodon-20260101T000000Z")).toThrow(/no Mastodon backup named/);
+    expect(() => w.fleet.mastodonBackupDownload(launchRow(w), "../latest.json")).toThrow(/not a Mastodon backup name/);
+  }, 180_000);
+
   it("deletes a backup from the bucket and the list", async () => {
     const w = await launched(chainSpec());
     await backUp(w);

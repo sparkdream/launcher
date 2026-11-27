@@ -266,6 +266,67 @@ export function presignGet(
   return `${base.protocol}//${base.host}${pathname}?${query}&X-Amz-Signature=${signature}`;
 }
 
+type S3Read = Pick<DataBackupStorage, "endpoint" | "bucket" | "region" | "accessKeyId" | "secret">;
+
+/** An object's size, from a one-byte ranged read (a signed link allows GET only). */
+export async function s3ObjectSize(s3: S3Read, key: string, fetchFn: typeof fetch = fetch): Promise<number> {
+  const res = await fetchFn(presignGet(s3, key, 300), { headers: { range: "bytes=0-0", "accept-encoding": "identity" } });
+  await res.body?.cancel().catch(() => undefined);
+  const total = Number(/\/(\d+)$/.exec(res.headers.get("content-range") ?? "")?.[1]);
+  if (res.status !== 206 || !Number.isFinite(total) || total <= 0) {
+    throw new Error(`the bucket would not give ${key.split("/").pop()} (HTTP ${res.status})`);
+  }
+  return total;
+}
+
+/**
+ * Read an object from first byte to last, as it arrives. A bucket that
+ * ends a response early (4everland does, a few percent of the time on a
+ * large object, and a browser's own download cannot pick up from there) is
+ * asked again from the byte the read stopped at; six attempts in a row
+ * that bring nothing fail it.
+ */
+export async function* s3ObjectStream(
+  s3: S3Read,
+  key: string,
+  size: number,
+  deps: { fetch?: typeof fetch; sleep?: (ms: number) => Promise<void> } = {},
+): AsyncGenerator<Uint8Array> {
+  const fetchFn = deps.fetch ?? fetch;
+  const sleep = deps.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
+  let offset = 0;
+  let empty = 0;
+  while (offset < size) {
+    const before = offset;
+    let why = "";
+    try {
+      const res = await fetchFn(presignGet(s3, key, 900), {
+        headers: { range: `bytes=${offset}-`, "accept-encoding": "identity" },
+      });
+      if (res.status !== 206 || !res.body) {
+        await res.body?.cancel().catch(() => undefined);
+        why = `HTTP ${res.status}`;
+      } else {
+        for await (const chunk of res.body as unknown as AsyncIterable<Uint8Array>) {
+          // never more than the size promised in the response's headers
+          const part = offset + chunk.length > size ? chunk.subarray(0, size - offset) : chunk;
+          offset += part.length;
+          yield part;
+          if (offset >= size) break;
+        }
+      }
+    } catch (e) {
+      why = String(e instanceof Error ? e.message : e).slice(0, 160);
+    }
+    if (offset >= size) return;
+    empty = offset > before ? 0 : empty + 1;
+    if (empty >= 6) {
+      throw new Error(`${key.split("/").pop()} stopped at byte ${offset} of ${size} and would not continue${why ? `: ${why}` : ""}`);
+    }
+    await sleep(empty * 1000);
+  }
+}
+
 export interface DataBackupDownload {
   name: string;
   /** reads the encrypted object, with no credentials, until expiresAt */

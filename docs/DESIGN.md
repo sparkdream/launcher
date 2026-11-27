@@ -1737,6 +1737,22 @@ its provider.
   open as one (`PGDMP`), the media must list as a tar. One that fails is
   deleted and taken again once; a second failure pauses with what the
   hashes say (different bytes than uploaded, or the same bytes undecryptable).
+- **Download** (a backup's download in the dialog, `GET
+  /api/fleet/:id/mastodon-backups/:name/download`): for a copy kept outside
+  the bucket. As with a chain-data backup, the conductor signs a link to
+  each of the two objects (S3 presigned GETs, valid 24 hours) and the
+  browser or `curl -C -` fetches them from the bucket directly, saved as
+  `<name>.db.dump.age` and `<name>.media.tar.age`. The dialog's "save with
+  the browser" does not use those links: 4everland ends a large response
+  early a few percent of the time, `curl -C -` picks up from there when
+  run again, and a browser's download just fails. It goes through the
+  conductor instead (`GET /api/download/:ticket`, a ticket per file handed
+  out with the links, kept in memory, valid as long as they are, and the
+  one `/api` route that needs no session since the browser opens it
+  itself), which reads the object as it arrives and asks again from the
+  byte a read stopped at (`s3ObjectStream`). The files are the
+  encrypted uploads, so the dialog shows each one's recorded sha256 and
+  size and the commands that open them with the fleet's age key.
 - **Restore** (`restoreMastodonBackup`). The dump is restored into the
   scratch database (`pg_restore` over the network, its harmless noise
   ignored; a failed download or decryption fails the step), the media

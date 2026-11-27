@@ -308,6 +308,7 @@ import {
   type DataBackupParams,
   type DataRestoreParams,
   type DataBackupRecord,
+  type DataBackupStorage,
 } from "./data-backup.js";
 import { MEDIA as MASTODON_MEDIA } from "./steps/mastodon-migrate.js";
 import {
@@ -317,10 +318,12 @@ import {
   forgetMastodonBackup,
   latestMastodonBackup,
   mastodonAutoRestore,
+  mastodonBackupDownload,
   mastodonBackupStorage,
   mastodonBackups,
   removeMastodonBackup,
   type MastodonBackupParams,
+  type MastodonBackupDownload,
   type MastodonRestoreParams,
 } from "./mastodon-backup.js";
 import { HANDOVER_STEPS, UNRETIRE_CMD, type NodeResizeParams } from "./node-resize.js";
@@ -4594,6 +4597,16 @@ export class FleetService {
       throw new Error("another operation is in progress: restore once it is done");
     }
     return this.db.createFleetOp(launch.id, "mastodon-restore", { name } satisfies MastodonRestoreParams);
+  }
+
+  /** Download links for a recorded Mastodon backup's two encrypted files. */
+  mastodonBackupDownload(launch: LaunchRow, name: string): MastodonBackupDownload {
+    return mastodonBackupDownload(this.db, launch.id, this.spec(launch), launchDirs(this.workRoot, launch.id).secrets, name);
+  }
+
+  /** The bucket Mastodon's backups go to, with its secret; null without one. */
+  mastodonBackupBucket(launch: LaunchRow): DataBackupStorage | null {
+    return mastodonBackupStorage(this.spec(launch), launchDirs(this.workRoot, launch.id).secrets);
   }
 
   /** Delete a recorded Mastodon backup from the bucket (through the running instance) and the fleet's list. */

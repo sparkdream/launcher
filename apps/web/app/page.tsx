@@ -1102,6 +1102,21 @@ export default function Page() {
       setError(String(e));
     }
   };
+  // the Mastodon backups dialog's download: links to the two encrypted files in the bucket
+  const [mastodonBackupLink, setMastodonBackupLink] = useState<
+    | { launchId: string; name: string; expiresAt: string; files: Array<{ file: string; url: string; saveUrl: string; sha256: string | null; bytes: number | null }> }
+    | null
+  >(null);
+  const linkMastodonBackup = async (launchId: string, name: string) => {
+    if (mastodonBackupLink?.launchId === launchId && mastodonBackupLink.name === name) return setMastodonBackupLink(null);
+    setError(null);
+    try {
+      const { getMastodonBackupDownload } = await import("../lib/api");
+      setMastodonBackupLink({ launchId, ...(await getMastodonBackupDownload(launchId, name)) });
+    } catch (e) {
+      setError(String(e));
+    }
+  };
   const removeMastodonBackup = async (launchId: string, b: { name: string; takenAt: string }) => {
     const what = `the Mastodon backup of ${new Date(b.takenAt).toLocaleString()}`;
     if (!window.confirm(`Delete ${what} from the bucket? It cannot be restored after.`)) return;
@@ -4280,11 +4295,12 @@ export default function Page() {
                       )}
                       {mb.backups.map((b) => {
                         const tag = !b.verified ? "unverified" : b.name === latest ? "latest" : "usable";
+                        const link = mastodonBackupLink?.launchId === f.launchId && mastodonBackupLink.name === b.name ? mastodonBackupLink : null;
                         return (
+                          <Fragment key={b.name}>
                           <div
-                            key={b.name}
                             title={b.name}
-                            style={{ display: "grid", gridTemplateColumns: "minmax(0,1fr) auto auto auto auto", alignItems: "center", gap: 12, padding: "10px 13px", borderBottom: "1px solid rgba(255,255,255,.06)" }}
+                            style={{ display: "grid", gridTemplateColumns: "minmax(0,1fr) auto auto auto auto auto", alignItems: "center", gap: 12, padding: "10px 13px", borderBottom: "1px solid rgba(255,255,255,.06)" }}
                           >
                             <span style={{ fontSize: 12.5, color: b.name === latest ? "#ecedf2" : "#c9cad6" }}>{new Date(b.takenAt).toLocaleString()}</span>
                             <span
@@ -4310,6 +4326,13 @@ export default function Page() {
                               {tag}
                             </span>
                             <button
+                              className="bk-download"
+                              title={`Download ${b.name} from the bucket, to keep a copy of your own`}
+                              onClick={() => void linkMastodonBackup(f.launchId, b.name)}
+                            >
+                              {link ? "hide" : "download"}
+                            </button>
+                            <button
                               className="bk-delete"
                               title="Replace the running instance's data with this backup"
                               disabled={moving || !b.verified}
@@ -4326,6 +4349,56 @@ export default function Page() {
                               delete
                             </button>
                           </div>
+                          {link && (
+                            <div style={{ display: "flex", flexDirection: "column", gap: 8, padding: "10px 13px 12px", background: "rgba(125,211,252,.04)", borderBottom: "1px solid rgba(255,255,255,.06)", fontSize: 12, color: "#9a9bab", lineHeight: 1.5 }}>
+                              <span>
+                                A backup is two files, the database and the uploaded media, still encrypted as they sit in the bucket.
+                                The links work until {new Date(link.expiresAt).toLocaleString()} and each reads its one file: treat them
+                                as private.
+                              </span>
+                              {link.files.map((file) => (
+                                <div key={file.file} style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                                  <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+                                    <span style={{ fontFamily: mono, color: "#c9cad6" }}>
+                                      {file.file}
+                                      {file.bytes !== null ? ` (${bytesText(file.bytes)})` : ""}
+                                    </span>
+                                    <a
+                                      className="bk-download"
+                                      href={file.saveUrl}
+                                      download={file.file}
+                                      title="Through the launcher, which carries on from where the bucket cuts a download short"
+                                    >
+                                      save with the browser
+                                    </a>
+                                    <button
+                                      className="bk-download"
+                                      title="Straight from the bucket. If it stops early, run it again: it picks up where it stopped"
+                                      onClick={() => {
+                                        void navigator.clipboard.writeText(`curl -fL -C - -o '${file.file}' '${file.url}'`);
+                                        showToast("copied the curl command");
+                                      }}
+                                    >
+                                      copy curl command
+                                    </button>
+                                  </div>
+                                  {file.sha256 && (
+                                    <span>
+                                      Check it: <code>sha256sum {file.file}</code> must print{" "}
+                                      <code style={{ wordBreak: "break-all" }}>{file.sha256}</code>
+                                    </span>
+                                  )}
+                                </div>
+                              ))}
+                              <span>
+                                To open them you need this fleet's age key (<code>age.txt</code> in the launch's secrets, also inside a full
+                                launcher backup). The database is a pg_dump in custom format, for pg_restore:{" "}
+                                <code style={{ wordBreak: "break-all" }}>age -d -i age.txt {link.files[0]!.file} &gt; db.dump</code>. The media
+                                is a tar of public/system: <code style={{ wordBreak: "break-all" }}>age -d -i age.txt {link.files[1]!.file} | tar -x</code>
+                              </span>
+                            </div>
+                          )}
+                          </Fragment>
                         );
                       })}
                     </div>
