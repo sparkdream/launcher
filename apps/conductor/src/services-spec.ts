@@ -15,6 +15,8 @@ export interface ServicesDraft {
   owner: { username: string; email: string };
   size?: "small" | "standard";
   registrations?: "open" | "approved" | "none";
+  /** Days other servers' media is kept (default 7; 0 keeps everything). */
+  mediaCacheDays?: number;
   /** The relay settings; `password` (typed) or `passwordFromFleet` (copied
    *  from a fleet's secret store at creation) for the secret. */
   smtp?: Record<string, unknown>;
@@ -42,6 +44,7 @@ export function servicesSpecDraft(
     owner: d.owner,
     registrations: d.registrations ?? "none",
     size: d.size ?? "small",
+    ...(d.mediaCacheDays !== undefined ? { mediaCacheDays: d.mediaCacheDays } : {}),
     ...(d.smtp ? { smtp: d.smtp } : {}),
     ...(d.walletLogin ? { walletLogin: d.walletLogin } : {}),
   };
@@ -104,6 +107,7 @@ export function servicesSpecFrom(
       owner: src?.owner ?? { username: "admin", email: "you@example.com" },
       ...(src?.size ? { size: src.size } : {}),
       ...(src?.registrations ? { registrations: src.registrations } : {}),
+      ...(src?.mediaCacheDays !== undefined ? { mediaCacheDays: src.mediaCacheDays } : {}),
       ...(smtp ? { smtp } : {}),
       ...(opts.sharing?.length ? { sharing: opts.sharing } : {}),
       // the source's login domain belongs to its old instance

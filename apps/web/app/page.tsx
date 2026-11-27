@@ -189,6 +189,7 @@ topology:
     #   domain: social.example.com
     #   owner: { username: admin, email: you@example.com }
     #   registrations: none            # none (default: bridge only) | approved | open
+    #   mediaCacheDays: 7              # days other servers' media is kept (default 7; 0 keeps everything)
     #   size: small                    # small (~2 CPU, 3.6 GB) | standard (~4 CPU, 8 GB); fixed per deployment
     #   # outgoing mail, so sign-ups can confirm their address (only needed
     #   # when registrations is not none); the password moves to the
@@ -2087,6 +2088,7 @@ export default function Page() {
       confirm?: boolean;
       peers?: string[];
       registrations?: "open" | "approved" | "none";
+      mediaCacheDays?: number;
       walletLogin?: { enabled: boolean; minTrustLevel?: string; domain?: string };
       web3?: Record<string, unknown> | null;
     } = {},
@@ -7427,7 +7429,7 @@ export default function Page() {
                                   {c.key === "mastodon" && (
                                     <button
                                       className="btn"
-                                      title="Who may sign up, and wallet sign-in (members of the linked chains sign in with Keplr; their handle is their x/name). Registrations and the sign-in trust level apply in place. Turning wallet sign-in on or off moves the instance to a new deployment at its current size, as a resize does."
+                                      title="Who may sign up, how long other servers' media is kept, and wallet sign-in (members of the linked chains sign in with Keplr; their handle is their x/name). Registrations, the media setting and the sign-in trust level apply in place. Turning wallet sign-in on or off moves the instance to a new deployment at its current size, as a resize does."
                                       onClick={async () => {
                                         try {
                                           const m = ((await getLaunch(f.launchId)).spec as any)?.topology?.components?.mastodon ?? {};
@@ -7441,6 +7443,18 @@ export default function Page() {
                                           if (!registrations) return;
                                           if (!["none", "approved", "open"].includes(registrations)) {
                                             setError('registrations must be "none", "approved" or "open"');
+                                            return;
+                                          }
+                                          const cacheDays = window.prompt(
+                                            "Days to keep other servers' media (images, videos and link previews on posts from accounts " +
+                                              "people here follow). Older copies are deleted daily and fetched again when someone opens " +
+                                              "the post. Local posts and uploads are never deleted. 0 keeps everything, which fills the " +
+                                              "media volume.",
+                                            String(m.mediaCacheDays ?? 7),
+                                          )?.trim();
+                                          if (!cacheDays) return;
+                                          if (!/^\d{1,4}$/.test(cacheDays) || Number(cacheDays) > 3650) {
+                                            setError("days to keep other servers' media must be a whole number from 0 to 3650");
                                             return;
                                           }
                                           const signIn = window.prompt(
@@ -7471,6 +7485,7 @@ export default function Page() {
                                           }
                                           fleetAction(f.launchId, c.dseq, "mastodon-settings", {
                                             registrations: registrations as "none" | "approved" | "open",
+                                            mediaCacheDays: Number(cacheDays),
                                             walletLogin: {
                                               enabled: signIn === "on",
                                               ...(minTrustLevel ? { minTrustLevel } : {}),

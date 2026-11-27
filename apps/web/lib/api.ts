@@ -660,6 +660,7 @@ export async function postFleetAction(
     size?: "small" | "standard" | "large";
     peers?: string[];
     registrations?: "open" | "approved" | "none";
+    mediaCacheDays?: number;
     walletLogin?: { enabled: boolean; minTrustLevel?: string; domain?: string };
     web3?: Record<string, unknown> | null;
   } = {},

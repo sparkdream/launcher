@@ -229,7 +229,7 @@ describe("mastodon launch", () => {
     expect(w.result.status).toBe("completed");
     expect(w.signer.signed).toHaveLength(6);
     const out = w.db.stepOutput<any>("fl", "configure-mastodon")!;
-    expect(out).toMatchObject({ owner: `@admin@${DOMAIN}`, created: true, registrations: "none" });
+    expect(out).toMatchObject({ owner: `@admin@${DOMAIN}`, created: true, registrations: "none", mediaCacheDays: 7 });
     const launchRow = w.db.getLaunch("fl")!;
     const acct = w.fleet.accounts(launchRow).find((a) => a.name === "mastodon-owner")!;
     expect(acct).toMatchObject({ address: `@admin@${DOMAIN}`, hasMnemonic: true });
@@ -501,7 +501,8 @@ describe("mastodon settings", () => {
     expect(w.result.status).toBe("completed");
     w.fleet.materialize("fl");
     const row = w.db.listFleetComponents("fl").find((c) => c.key === "mastodon")!;
-    const settings = { registrations: "approved" as const, walletLogin: { minTrustLevel: "established" } };
+    expect(w.services.provider.mastodon.get(row.dseq)!.mediaCacheDays).toBe(7);
+    const settings = { registrations: "approved" as const, mediaCacheDays: 0, walletLogin: { minTrustLevel: "established" } };
     expect(w.fleet.mastodonSettingsMove(w.db.getLaunch("fl")!, settings)).toBe(false);
     const { opId, move } = w.fleet.requestMastodonSettings(w.db.getLaunch("fl")!, row, settings);
     expect(move).toBe(false);
@@ -513,9 +514,10 @@ describe("mastodon settings", () => {
 
     const inst = w.services.provider.mastodon.get(row.dseq)!;
     expect(inst.registrations).toBe("approved");
+    expect(inst.mediaCacheDays).toBe(0);
     expect(inst.loginChains!.fl.minTrustLevel).toBe("TRUST_LEVEL_ESTABLISHED");
     const stored = JSON.parse(w.db.getLaunch("fl")!.spec_json).topology.components.mastodon;
-    expect(stored).toMatchObject({ registrations: "approved", walletLogin: { enabled: true, minTrustLevel: "established" } });
+    expect(stored).toMatchObject({ registrations: "approved", mediaCacheDays: 0, walletLogin: { enabled: true, minTrustLevel: "established" } });
 
     // a setting the spec refuses changes nothing
     expect(() => w.fleet.requestMastodonSettings(w.db.getLaunch("fl")!, row, { walletLogin: { minTrustLevel: "elder" } })).toThrow(

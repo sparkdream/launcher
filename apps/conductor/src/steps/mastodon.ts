@@ -35,7 +35,8 @@ import { queryJson } from "./phase-g.js";
  *
  *   configure-mastodon  the Owner account (its password kept for the fleet's
  *                       accounts panel: the only time it is ever shown) and
- *                       the registrations mode
+ *                       the registrations mode, how long other servers'
+ *                       media is kept (mediaCacheDays)
  *                       and, with walletLogin, the chains whose members may
  *                       sign in (its own, and every chain whose standalone
  *                       bridge links it)
@@ -76,7 +77,7 @@ async function bootstrapOn(
     try {
       const { stdout } = await ctx.services.provider.shellExec(
         cert, lease.hostUri, lease.dseq, lease.gseq, lease.oseq, "mastodon",
-        ["mastodon-bootstrap", ...args],
+        args[0] === "sh" ? args : ["mastodon-bootstrap", ...args],
       );
       const line = stdout.trim().split("\n").pop() ?? "";
       return JSON.parse(line) as Record<string, unknown>;
@@ -87,11 +88,29 @@ async function bootstrapOn(
   throw new Error(`mastodon-bootstrap ${args[0]} kept failing: ${lastError}`);
 }
 
+/**
+ * Set how long the instance keeps other servers' media (Mastodon's "media
+ * cache retention period"; its daily vacuum deletes older copies, and link
+ * preview images with them). Run as a rails one-liner and not a
+ * mastodon-bootstrap action, so it works on every image already deployed.
+ * 0 clears the setting: nothing is deleted.
+ */
+export function mediaRetentionCommand(days: number): string[] {
+  const value = days > 0 ? String(days) : "nil";
+  return [
+    "sh",
+    "-c",
+    "cd /opt/mastodon && setpriv --reuid=991 --regid=991 --init-groups env HOME=/opt/mastodon " +
+      `bundle exec rails runner 'Setting.media_cache_retention_period = ${value}' >&2 && ` +
+      `echo '{"mediaCacheDays":${days}}'`,
+  ];
+}
+
 export async function configureMastodon(
   ctx: StepCtx,
   _stepName: string,
   spec: LaunchSpec,
-): Promise<{ owner: string; created: boolean; registrations: string }> {
+): Promise<{ owner: string; created: boolean; registrations: string; mediaCacheDays: number }> {
   const m = spec.topology.components.mastodon!;
   const owner = m.owner!;
   const res = await bootstrap(ctx, ["owner", owner.username, owner.email]);
@@ -100,6 +119,7 @@ export async function configureMastodon(
     ctx.log(`mastodon: owner @${owner.username}@${m.domain} created — its password is in the fleet's accounts panel`);
   }
   await bootstrap(ctx, ["registrations", m.registrations]);
+  await bootstrap(ctx, mediaRetentionCommand(m.mediaCacheDays));
   const loginChains = mastodonLoginDomain(spec)
     ? await syncLoginChains(ctx, ctx.launchId, (args) => bootstrap(ctx, args))
     : undefined;
@@ -107,6 +127,7 @@ export async function configureMastodon(
     owner: `@${owner.username}@${m.domain}`,
     created: res.created === true,
     registrations: m.registrations,
+    mediaCacheDays: m.mediaCacheDays,
     ...(loginChains !== undefined ? { loginChains } : {}),
   };
 }

@@ -444,6 +444,15 @@ const mastodonComponent = z.object({
    */
   registrations: z.enum(["open", "approved", "none"]).default("none"),
   /**
+   * How many days the instance keeps its copies of other servers' media
+   * (the images, videos and link previews attached to posts it receives).
+   * Mastodon itself never deletes them, and following a few busy accounts
+   * fills a 10 GiB media volume in weeks. Older copies are deleted daily
+   * and fetched again when someone opens the post. Local posts and uploads
+   * are never touched. 0 keeps everything.
+   */
+  mediaCacheDays: z.number().int().min(0).max(3650).default(7),
+  /**
    * Resources: "small" (~2 CPU, ~3.6 GB RAM, 10 GiB media; a new community)
    * or "standard" (~4 CPU, ~8 GB, 20 GiB media). A deployment's resources
    * are fixed on Akash, so changing it means a fresh instance: size up

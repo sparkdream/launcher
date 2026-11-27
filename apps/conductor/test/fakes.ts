@@ -336,7 +336,7 @@ export class FakeProviderGateway {
    *  answered in memory). */
   mastodon = new Map<
     string,
-    { accounts: Set<string>; registrations?: string; token?: string; loginChains?: Record<string, any> }
+    { accounts: Set<string>; registrations?: string; mediaCacheDays?: number; token?: string; loginChains?: Record<string, any> }
   >();
   /** Bootstrap calls that fail before one succeeds (instance still starting). */
   mastodonNotReady = 0;
@@ -589,6 +589,14 @@ export class FakeProviderGateway {
     if (this.apiDownDseqs.has(dseq)) throw new Error("lease shell: provider reported a failure (pod restarting?)");
     if (this.downServices.has(`${dseq}/${_service}`)) throw new Error("lease shell: no active replicas for service");
     if (cmd[0] === "mastodon-bootstrap") return this.mastodonBootstrap(dseq, cmd.slice(1));
+    // the media retention one-liner (mediaRetentionCommand): nil is "keep everything"
+    const retention = /Setting\.media_cache_retention_period = (\d+|nil)/.exec(script);
+    if (retention) {
+      const days = retention[1] === "nil" ? 0 : Number(retention[1]);
+      const inst = this.mastodon.get(dseq);
+      if (inst) inst.mediaCacheDays = days;
+      return { stdout: `{"mediaCacheDays":${days}}\n`, stderr: "" };
+    }
     if (script.includes("127.0.0.1:8080/health")) return { stdout: `${this.headscaleSelf}\n`, stderr: "" };
     // a node's data volume: 20 GiB, a quarter used unless a test says otherwise
     if (script.startsWith("df -Pk")) {

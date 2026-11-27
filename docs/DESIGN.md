@@ -1493,7 +1493,14 @@ retargetable.
      to host the bridge account, and authors follow that account from their
      own servers, so nothing needs local sign-ups. `approved` and `open`
      remain for an instance meant as a community home.
-  4. With wallet sign-in, sync the chains whose members may sign in (below).
+  4. Set how long other servers' media is kept (`mediaCacheDays`, default
+     7): Mastodon's media cache retention period. Mastodon copies every
+     image and video on the posts it receives and deletes none of them
+     unless this is set; an instance with 8 accounts filled its 10 GiB
+     media volume in four weeks. Its daily cleanup then deletes older
+     copies (fetched again on demand); local posts and uploads are never
+     deleted. `0` keeps everything.
+  5. With wallet sign-in, sync the chains whose members may sign in (below).
 
   Health checks and DNS gates cover both ingresses (descriptor `ingress`).
 
@@ -1756,11 +1763,11 @@ its provider.
   lease-shell path.
 
 **Settings** (fleet row "settings…", action `mastodon-settings`:
-`registrations`, and `walletLogin` merged into the current one). The new
+`registrations`, `mediaCacheDays`, and `walletLogin` merged into the current one). The new
 settings are validated as a whole spec first, and nothing is written when
 they fail. The path depends on whether the deployment's services change:
 
-- **In place.** The registrations mode and the sign-in trust floor live in
+- **In place.** The registrations mode, the media setting and the sign-in trust floor live in
   the instance (its database and chain list). The spec takes them, and a
   `reconfigure` of Mastodon re-runs `configure-mastodon`, which sets
   registrations and re-syncs the chains. It needs no signature and causes

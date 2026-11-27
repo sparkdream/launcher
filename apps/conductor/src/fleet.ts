@@ -664,6 +664,8 @@ export { consensusAddress };
 /** The Mastodon settings a running instance can change (settings action). */
 export interface MastodonSettings {
   registrations?: "open" | "approved" | "none";
+  /** Days other servers' media is kept; 0 keeps everything. */
+  mediaCacheDays?: number;
   walletLogin?: Record<string, unknown>;
 }
 
@@ -3723,6 +3725,7 @@ export class FleetService {
     const m = stored.topology.components.mastodon;
     if (!m?.enabled) throw new Error("this fleet runs no Mastodon");
     if (settings.registrations) m.registrations = settings.registrations;
+    if (settings.mediaCacheDays !== undefined) m.mediaCacheDays = settings.mediaCacheDays;
     const walletLogin = settings.walletLogin ? { ...(m.walletLogin ?? {}), ...settings.walletLogin } : m.walletLogin;
     const next = withDefaults({
       ...stored,

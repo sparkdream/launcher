@@ -854,6 +854,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
       /** mastodon-settings: who may sign up, and wallet sign-in (merged into
        *  the current settings). */
       registrations?: "open" | "approved" | "none";
+      mediaCacheDays?: number;
       walletLogin?: Record<string, unknown>;
       /** bridge-peers (Mastodon): the other servers bridged as their own peers. */
       peers?: string[];
@@ -1063,11 +1064,12 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
         }
       }
       case "mastodon-settings": {
-        if (body.registrations === undefined && body.walletLogin === undefined) {
-          return reply.status(400).send({ error: "nothing to change: give registrations and/or walletLogin" });
+        if (body.registrations === undefined && body.walletLogin === undefined && body.mediaCacheDays === undefined) {
+          return reply.status(400).send({ error: "nothing to change: give registrations, mediaCacheDays and/or walletLogin" });
         }
         const settings = {
           ...(body.registrations !== undefined ? { registrations: body.registrations } : {}),
+          ...(body.mediaCacheDays !== undefined ? { mediaCacheDays: body.mediaCacheDays } : {}),
           ...(body.walletLogin !== undefined ? { walletLogin: body.walletLogin } : {}),
         };
         try {
