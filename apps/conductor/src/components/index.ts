@@ -9,13 +9,14 @@ import { scanner } from "./scanner.js";
 import { hub } from "./hub.js";
 import { ntfy } from "./ntfy.js";
 import { battle } from "./battle.js";
+import { docs } from "./docs.js";
 import type { ComponentDescriptor } from "./types.js";
 
 export type { ComponentDescriptor, RenderInput, SdlResources, Tunnel } from "./types.js";
 export { explorerChainEnv } from "./explorer.js";
 export { imageUploadsSecretProblem } from "./frontend.js";
 
-const REGISTRY: Record<ComponentKey, ComponentDescriptor> = { explorer, frontend, relayer, mastodon, verifier, bridge, scanner, hub, ntfy, battle };
+const REGISTRY: Record<ComponentKey, ComponentDescriptor> = { explorer, frontend, relayer, mastodon, verifier, bridge, scanner, hub, ntfy, battle, docs };
 
 export function descriptor(key: ComponentKey): ComponentDescriptor {
   return REGISTRY[key];

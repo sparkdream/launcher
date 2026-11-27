@@ -861,6 +861,7 @@ export const launchSpecSchema = z.object({
       scanner: scannerComponent.optional(),
       ntfy: ntfyComponent.optional(),
       battle: battleComponent.optional(),
+      docs: componentToggle.optional(),
     }),
     /**
      * Public chain endpoints, served by sentry-0 via accept-domain ingress
@@ -928,6 +929,7 @@ export const launchSpecSchema = z.object({
         scanner: componentProviderRules.optional(),
         ntfy: componentProviderRules.optional(),
         battle: componentProviderRules.optional(),
+        docs: componentProviderRules.optional(),
       })
       .strict()
       .default({}),
@@ -1012,6 +1014,8 @@ export const launchSpecSchema = z.object({
     ntfy: z.string().optional(),
     /** The battle royale game server (sparkdreamnft/battle-royale). */
     battle: z.string().optional(),
+    /** The documentation site (sparkdreamnft/docs). */
+    docs: z.string().optional(),
   }),
 
   security: z.object({

@@ -33,6 +33,7 @@ export interface Profile {
     hub: string;
     ntfy: string;
     battle: string;
+    docs: string;
   };
   security: { keyMode: "softsign" | "tmkms" };
   infra: {
@@ -89,6 +90,10 @@ const NTFY_IMAGE = "binwiederhier/ntfy:v2.28.0";
 // the battle royale game (the battle-royale repo's Dockerfile: game server
 // and its client on one port); versioned on its own, by the repo's git tags
 const BATTLE_IMAGE = "sparkdreamnft/battle-royale:v1.0.11";
+// the documentation site (the sparkdream-docs repo's Dockerfile: its Starlight
+// build behind nginx); versioned on its own, each image built from one chain
+// release's docs/
+const DOCS_IMAGE = "sparkdreamnft/docs:v1.0.0";
 
 export type NodeSize = "small" | "standard" | "large";
 
@@ -190,6 +195,7 @@ export const profiles: Record<NetworkType, Profile> = {
       hub: HUB_IMAGE,
       ntfy: NTFY_IMAGE,
       battle: BATTLE_IMAGE,
+      docs: DOCS_IMAGE,
     },
     security: { keyMode: "softsign" },
     infra: {
@@ -236,6 +242,7 @@ export const profiles: Record<NetworkType, Profile> = {
       hub: HUB_IMAGE,
       ntfy: NTFY_IMAGE,
       battle: BATTLE_IMAGE,
+      docs: DOCS_IMAGE,
     },
     security: { keyMode: "softsign" },
     infra: {
@@ -280,6 +287,7 @@ export const profiles: Record<NetworkType, Profile> = {
       hub: HUB_IMAGE,
       ntfy: NTFY_IMAGE,
       battle: BATTLE_IMAGE,
+      docs: DOCS_IMAGE,
     },
     security: { keyMode: "tmkms" },
     infra: {

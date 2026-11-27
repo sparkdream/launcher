@@ -10,7 +10,7 @@ import type { LaunchSpec } from "./schema.js";
  * kind is an entry here plus a descriptor there — not a sweep for
  * `key === "explorer"`.
  */
-export const COMPONENT_KEYS = ["explorer", "frontend", "relayer", "mastodon", "verifier", "bridge", "scanner", "hub", "ntfy", "battle"] as const;
+export const COMPONENT_KEYS = ["explorer", "frontend", "relayer", "mastodon", "verifier", "bridge", "scanner", "hub", "ntfy", "battle", "docs"] as const;
 export type ComponentKey = (typeof COMPONENT_KEYS)[number];
 
 export interface ComponentKind {
@@ -162,6 +162,20 @@ export const COMPONENT_KINDS: Readonly<Record<ComponentKey, ComponentKind>> = {
     // a game server (the battle-royale repo's image): runs the same beside a
     // chain or in a services fleet; with battle.web3 it writes results to a
     // chain through its public api and rpc domains, never through the mesh
+    mesh: false,
+    ssh: false,
+    domain: true,
+    needsSentry: false,
+    needsLcd: false,
+    needsGrpc: false,
+  },
+  docs: {
+    key: "docs",
+    label: "Documentation",
+    summary: "Documentation site: user guides, operator guides and module specs",
+    // a static site (nginx serving the docs repo's build, which carries the
+    // chain repo's docs/ as of one release): reads nothing from any chain, so
+    // it runs the same beside a chain or in a services fleet
     mesh: false,
     ssh: false,
     domain: true,

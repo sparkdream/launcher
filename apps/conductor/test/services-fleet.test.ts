@@ -167,6 +167,54 @@ describe("landing page hub", () => {
   }, 120_000);
 });
 
+describe("documentation site", () => {
+  it("renders a static site on its domain, with no env and nothing chain-specific", () => {
+    const s = servicesSpec();
+    (s.topology.components as any).docs = { enabled: true, domain: "aurora.example" };
+    const spec = withDefaults(s as any);
+    expect(validateSpec(spec).errors).toEqual([]);
+    expect(spec.images.docs).toMatch(/^sparkdreamnft\/docs:/);
+    const out = descriptorFor("docs")!.render({
+      spec,
+      component: { key: "docs", image: spec.images.docs, domain: "aurora.example" },
+    } as any) as any;
+    expect(out.docs.service).toEqual({
+      image: spec.images.docs,
+      expose: [{ port: 80, as: 80, accept: ["aurora.example"], to: [{ global: true }] }],
+    });
+    // a domain is required, as for every public kind
+    (s.topology.components as any).docs = { enabled: true };
+    expect(validateSpec(withDefaults(s as any)).errors.map((e) => e.path)).toContain("topology.components.docs.domain");
+  });
+
+  it("is added to a running services fleet beside its Mastodon", async () => {
+    const work = tmp();
+    const db = new ConductorDb(path.join(work, "state.db"));
+    const services = fakeServices();
+    const signer = new FakeSigner();
+    const s = servicesSpec();
+    db.createLaunch("svc", JSON.stringify(s), "akash1owner");
+    expect((await runWithSigner(db, "svc", s, work, allSteps(s), services, signer)).status).toBe("completed");
+    const fleet = new FleetService(db, services, work);
+    fleet.materialize("svc");
+
+    fleet.requestAddComponent(db.getLaunch("svc")!, "docs", { domain: "aurora.example" });
+    const stored = JSON.parse(db.getLaunch("svc")!.spec_json) as LaunchSpec;
+    expect(stored.topology.components.docs).toMatchObject({ enabled: true, domain: "aurora.example" });
+    const done = await runWithSigner(
+      db, "svc", stored, work,
+      [...buildPreLaunchOpSteps(db, "svc"), ...allSteps(stored), ...buildOpSteps(db, "svc")],
+      services, signer,
+    );
+    expect(done.reason ?? "").toBe("");
+    expect(done.status).toBe("completed");
+    expect(db.listFleetOps("svc").find((o) => o.kind === "add-component")!.status).toBe("done");
+    const rows = db.listFleetComponents("svc").filter((c) => c.state !== "closed");
+    expect(rows.map((c) => c.key).sort()).toEqual(["docs", "mastodon"]);
+    db.close();
+  }, 120_000);
+});
+
 /** A well-formed sprkdrm address: the game management account's. */
 const KING = "sprkdrm1qpzry9x8gf2tvdw0s3jn54khce6mua7lqpzry9";
 
@@ -535,7 +583,7 @@ describe("the add dialog's options", () => {
     fleet.materialize("svc");
     const o = await fleet.addOptions(db.getLaunch("svc")!);
     // mastodon runs already; no nodes in a services fleet, so no sentry
-    expect(o.kinds.map((k) => k.key).sort()).toEqual(["battle", "hub", "ntfy"]);
+    expect(o.kinds.map((k) => k.key).sort()).toEqual(["battle", "docs", "hub", "ntfy"]);
     expect(o.sentry).toBeUndefined();
     const ntfy = o.kinds.find((k) => k.key === "ntfy")!;
     expect(ntfy).toMatchObject({ label: "Alerts (ntfy)", needsDomain: true, signatures: 2, version: "v2.28.0" });

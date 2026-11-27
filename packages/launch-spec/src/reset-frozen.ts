@@ -36,6 +36,7 @@ export const RESET_FROZEN_PATHS = [
   "images.hub",
   "images.ntfy",
   "images.battle",
+  "images.docs",
   "images.relayer",
   "images.mastodon",
   "images.mastodonStreaming",

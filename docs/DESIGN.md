@@ -1785,7 +1785,8 @@ they fail. The path depends on whether the deployment's services change:
 ### Services fleet (`kind: services`)
 
 A fleet with no chain: no validators, sentries, genesis or mesh, only
-chain-independent components several chains share. Today that is Mastodon
+chain-independent components several chains share: Mastodon, the landing
+page, the alerts server, the battle game and the documentation site
 (`SERVICES_FLEET_COMPONENTS`). It exists because a social server's life is
 not a chain's: a chain fleet is reset, halted for upgrades and eventually
 shut down, while an instance's identity is permanent, and with a bridge per

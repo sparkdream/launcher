@@ -264,6 +264,12 @@ topology:
     #   #   wallet: <your member address>   # or: account: arcade
     #   #   # session: { days: 30, spendLimit: "25000000" }
     #   #   # target: { fleet: <launch id or network name> }
+    # Documentation site (sparkdreamnft/docs) on its domain: a static site
+    # whose image carries the chain repo's docs as of one release. It reads
+    # nothing from the chain, so it also runs in a services fleet.
+    # docs:
+    #   enabled: true
+    #   domain: docs.example.com
   # required when frontend is enabled — sentry-0 serves these domains:
   # publicEndpoints:
   #   api: api.example.com

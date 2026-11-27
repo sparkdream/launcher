@@ -1228,6 +1228,10 @@ function validateServicesFleet(
       err("topology.components.battle.web3.target", "a services fleet has no chain: name the fleet whose chain the game writes to");
     }
   }
+  if (spec.topology.components.docs?.enabled) {
+    if (!spec.topology.components.docs.domain) err("topology.components.docs.domain", "domain is required when enabled");
+    if (!spec.images.docs) err("images.docs", "image is required when enabled");
+  }
 }
 
 /**
