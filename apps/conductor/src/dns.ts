@@ -1,3 +1,4 @@
+import { Resolver } from "node:dns/promises";
 import fs from "node:fs";
 import path from "node:path";
 import { readSecretFile, writeSecretFile } from "./secrets.js";
@@ -23,6 +24,55 @@ export interface DnsUpdater {
    *  target: false when not configured, no zone holds it, or the token may
    *  not edit origin rules (the CNAME may then be set already). */
   pointOrigin?(name: string, target: string, port: number): Promise<boolean>;
+  /** Whether the zone's own nameservers serve `name` yet (servedByZone):
+   *  false = they say it does not exist, null = could not tell. */
+  served?(name: string): Promise<boolean | null>;
+}
+
+/**
+ * Whether the nameservers of `name`'s zone serve it: true when every one
+ * that answers has the name, false when one says it does not exist, null
+ * when that cannot be told (no zone found, nameservers out of reach).
+ *
+ * This is what a step waits on between setting a record and its first
+ * lookup of the name. A record takes a few seconds to reach the zone's
+ * nameservers, and a lookup in that gap comes back "does not exist", which
+ * the machine's resolver may keep for as long as the zone's SOA allows:
+ * 30 minutes on Cloudflare (2026-11-27: docs.sparkdream.io probed two
+ * seconds after its record was made, and the verify step could not resolve
+ * a site that was up until 21:30). The zone's nameservers cache nothing, so
+ * asking them costs nothing; the name itself is never asked of the system
+ * resolver here, only its parents' NS records.
+ */
+export async function servedByZone(name: string): Promise<boolean | null> {
+  try {
+    const system = new Resolver({ timeout: 3000, tries: 1 });
+    const labels = name.split(".");
+    let hosts: string[] = [];
+    for (let i = 1; i < labels.length - 1 && hosts.length === 0; i++) {
+      hosts = await system.resolveNs(labels.slice(i).join(".")).catch(() => []);
+    }
+    const ips = (await Promise.all(hosts.slice(0, 4).map((h) => system.resolve4(h).catch(() => [])))).map((a) => a[0]).filter((ip): ip is string => !!ip);
+    const answers = await Promise.all(
+      ips.map(async (ip) => {
+        const zone = new Resolver({ timeout: 3000, tries: 2 });
+        zone.setServers([ip]);
+        try {
+          await zone.resolve4(name);
+          return true;
+        } catch (e) {
+          const code = (e as NodeJS.ErrnoException).code;
+          // no address but the name exists (a CNAME that is not flattened)
+          if (code === "ENODATA") return true;
+          return code === "ENOTFOUND" ? false : null;
+        }
+      }),
+    );
+    if (answers.includes(false)) return false;
+    return answers.includes(true) ? true : null;
+  } catch {
+    return null;
+  }
 }
 
 const tokenFile = (workRoot: string) => path.join(workRoot, "secrets", "cloudflare-token");
@@ -92,6 +142,10 @@ export class CloudflareDns implements DnsUpdater {
     private readonly fetchImpl: typeof fetch = (...a) => fetch(...a),
     private readonly api = "https://api.cloudflare.com/client/v4",
   ) {}
+
+  served(name: string): Promise<boolean | null> {
+    return servedByZone(name);
+  }
 
   private async call<T>(token: string, method: string, url: string, body?: unknown): Promise<T> {
     const res = await this.fetchImpl(`${this.api}${url}`, {

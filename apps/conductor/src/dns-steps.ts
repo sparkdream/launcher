@@ -22,7 +22,31 @@ export async function pointDns(ctx: StepCtx, records: { domain: string; target: 
     }
   }
   if (done.length > 0) ctx.log(`DNS pointed through Cloudflare: ${records.filter((r) => done.includes(r.domain)).map((r) => `${r.domain} → ${r.target}`).join(", ")}`);
+  await awaitServed(ctx, done);
   return done;
+}
+
+/** Tries, 2.5s apart, that awaitServed gives a new record to reach its zone's nameservers. */
+const SERVED_TRIES = 24;
+
+/**
+ * Hold until the zone's nameservers serve each domain just set, so that the
+ * caller's first lookup of it cannot land before the record exists and
+ * leave "does not exist" in this machine's resolver for half an hour
+ * (dns.ts servedByZone). Bounded at a minute a domain; it only goes on
+ * waiting while the nameservers say the name is missing, so an updater
+ * that cannot tell (or a record that was already there) costs nothing.
+ */
+async function awaitServed(ctx: StepCtx, domains: string[]): Promise<void> {
+  const dns = ctx.services.dns;
+  if (!dns?.served) return;
+  for (const domain of domains) {
+    for (let i = 0; i < SERVED_TRIES; i++) {
+      if ((await dns.served(domain).catch(() => null)) !== false) break;
+      if (i === 0) ctx.log(`waiting for ${domain}'s nameservers to serve the new record before looking it up`);
+      await ctx.services.sleep(2500);
+    }
+  }
 }
 
 /** A sentry public endpoint as Cloudflare must route it: CNAME `target`, Origin Rule `port`. */
@@ -63,6 +87,7 @@ export async function pointOrigins(ctx: StepCtx, records: OriginRecord[]): Promi
       ctx.log(`DNS update for ${r.domain} failed: ${String(e instanceof Error ? e.message : e).slice(0, 200)}`);
     }
   }
+  await awaitServed(ctx, done);
   if (done.length > 0) {
     ctx.log(
       `DNS and origin rules set through Cloudflare: ${records

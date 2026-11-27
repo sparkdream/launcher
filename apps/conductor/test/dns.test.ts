@@ -9,6 +9,8 @@ import { FleetService } from "../src/fleet.js";
 import { buildOpSteps, buildPreLaunchOpSteps } from "../src/fleet-ops.js";
 import { allSteps } from "../src/index.js";
 import { CloudflareDns, onlyHost, type DnsUpdater } from "../src/dns.js";
+import { pointDns } from "../src/dns-steps.js";
+import type { StepCtx } from "../src/engine.js";
 import { fakeServices, FakeSigner } from "./fakes.js";
 
 const tmpDirs: string[] = [];
@@ -393,4 +395,26 @@ describe("a move with the DNS token set", () => {
     expect(ports["api.sparkdream.io"]).toBeGreaterThan(1000);
     expect(ports["rpc.sparkdream.io"]).toBeGreaterThan(1000);
   }, 240_000);
+
+  it("holds a new record's first lookup until the zone's nameservers serve it", async () => {
+    const run = async (answers: (boolean | null)[]) => {
+      let asked = 0;
+      let slept = 0;
+      const dns: DnsUpdater = {
+        pointCname: async () => true,
+        served: async () => answers[Math.min(asked++, answers.length - 1)]!,
+      };
+      const ctx = { services: { dns, sleep: async () => void slept++ }, log: () => {} } as unknown as StepCtx;
+      const set = await pointDns(ctx, [{ domain: "docs.sparkdream.io", target: "x.ingress.example" }]);
+      return { set, asked, slept };
+    };
+    // missing twice, then served: two waits, and the domain still counts as set
+    expect(await run([false, false, true])).toEqual({ set: ["docs.sparkdream.io"], asked: 3, slept: 2 });
+    // nameservers that cannot be asked hold nothing up
+    expect(await run([null])).toEqual({ set: ["docs.sparkdream.io"], asked: 1, slept: 0 });
+    // a record that never shows up is given a minute, then the step goes on
+    const never = await run([false]);
+    expect(never.set).toEqual(["docs.sparkdream.io"]);
+    expect(never.slept).toBe(24);
+  });
 });
