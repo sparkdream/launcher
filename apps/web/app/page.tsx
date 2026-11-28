@@ -964,7 +964,7 @@ export default function Page() {
   };
   // the chain backups dialog's download: a link to the encrypted file in the bucket
   const [backupLink, setBackupLink] = useState<
-    { launchId: string; name: string; url: string; expiresAt: string; sha256: string | null } | null
+    { launchId: string; name: string; url: string; saveUrl: string; expiresAt: string; sha256: string | null } | null
   >(null);
   const linkChainBackup = async (launchId: string, name: string) => {
     if (backupLink?.launchId === launchId && backupLink.name === name) return setBackupLink(null);
@@ -4012,16 +4012,21 @@ export default function Page() {
                           {link && (
                             <div style={{ display: "flex", flexDirection: "column", gap: 8, padding: "10px 13px 12px", background: "rgba(125,211,252,.04)", borderBottom: "1px solid rgba(255,255,255,.06)", fontSize: 12, color: "#9a9bab", lineHeight: 1.5 }}>
                               <span>
-                                The file comes straight from the bucket, still encrypted, and can be as large as the node's data. The link works
+                                The file is still encrypted, as it sits in the bucket, and can be as large as the node's data. The link works
                                 until {new Date(link.expiresAt).toLocaleString()} and reads this one file: treat it as private.
                               </span>
                               <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-                                <a className="bk-download" href={link.url} download={b.name} rel="noreferrer">
+                                <a
+                                  className="bk-download"
+                                  href={link.saveUrl}
+                                  download={b.name}
+                                  title="Through the launcher, which carries on from where the bucket cuts a download short"
+                                >
                                   save with the browser
                                 </a>
                                 <button
                                   className="bk-download"
-                                  title="A download that picks up where it stopped when the command is run again"
+                                  title="Straight from the bucket. If it stops early, run it again: it picks up where it stopped"
                                   onClick={() => {
                                     void navigator.clipboard.writeText(curl);
                                     showToast("copied the curl command");

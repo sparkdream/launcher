@@ -1006,7 +1006,7 @@ export async function postDataBackup(
 export async function getDataBackupDownload(
   launchId: string,
   name: string,
-): Promise<{ name: string; url: string; expiresAt: string; sha256: string | null }> {
+): Promise<{ name: string; url: string; saveUrl: string; expiresAt: string; sha256: string | null }> {
   return json(await afetch(`/api/fleet/${launchId}/data-backups/${encodeURIComponent(name)}/download`));
 }
 /** Delete a recorded chain-data backup from the bucket and the fleet's list. */

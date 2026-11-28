@@ -329,6 +329,8 @@ export async function* s3ObjectStream(
 
 export interface DataBackupDownload {
   name: string;
+  /** the object's key in the bucket */
+  key: string;
   /** reads the encrypted object, with no credentials, until expiresAt */
   url: string;
   expiresAt: string;
@@ -352,6 +354,7 @@ export function dataBackupDownload(
   if (!storage) throw new Error("this fleet has no backup bucket");
   return {
     name,
+    key: `${storage.prefix}/${name}`,
     url: presignGet(storage, `${storage.prefix}/${name}`, DOWNLOAD_LINK_SECS, now),
     expiresAt: new Date(now.getTime() + DOWNLOAD_LINK_SECS * 1000).toISOString(),
     sha256: record.sha256 ?? null,

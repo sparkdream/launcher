@@ -4604,6 +4604,11 @@ export class FleetService {
     return mastodonBackupDownload(this.db, launch.id, this.spec(launch), launchDirs(this.workRoot, launch.id).secrets, name);
   }
 
+  /** The bucket the chain-data backups go to, with its secret; null without one. */
+  dataBackupBucket(launch: LaunchRow): DataBackupStorage | null {
+    return dataBackupStorage(this.spec(launch), launchDirs(this.workRoot, launch.id).secrets);
+  }
+
   /** The bucket Mastodon's backups go to, with its secret; null without one. */
   mastodonBackupBucket(launch: LaunchRow): DataBackupStorage | null {
     return mastodonBackupStorage(this.spec(launch), launchDirs(this.workRoot, launch.id).secrets);

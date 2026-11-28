@@ -1024,8 +1024,10 @@ on devnet in 2026-10). The node image must carry `s5cmd`,
   /api/fleet/:id/data-backups/:name/download`): for a copy kept outside the
   bucket, which matters most for a kept copy since nothing ever retakes it.
   The conductor signs a link to the object (an S3 presigned GET, valid 24
-  hours, path style) and the browser or `curl -C -` fetches it from the
-  bucket directly; nothing passes through the conductor or a node. The file
+  hours, path style) for `curl -C -` to fetch from the bucket directly.
+  "Save with the browser" goes through the conductor instead (`GET
+  /api/download/:ticket`, see Mastodon's download), since a browser cannot
+  pick up a response the bucket ends early. The file
   is the encrypted upload, so the dialog also shows the recorded sha256 to
   check it against and the command that unpacks it with the fleet's age key
   (`secrets/age.txt`, also in a full launcher backup).
@@ -1739,7 +1741,7 @@ its provider.
   hashes say (different bytes than uploaded, or the same bytes undecryptable).
 - **Download** (a backup's download in the dialog, `GET
   /api/fleet/:id/mastodon-backups/:name/download`): for a copy kept outside
-  the bucket. As with a chain-data backup, the conductor signs a link to
+  the bucket. The conductor signs a link to
   each of the two objects (S3 presigned GETs, valid 24 hours) and the
   browser or `curl -C -` fetches them from the bucket directly, saved as
   `<name>.db.dump.age` and `<name>.media.tar.age`. The dialog's "save with

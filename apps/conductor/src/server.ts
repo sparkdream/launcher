@@ -1842,13 +1842,46 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
       return reply.status(409).send({ error: String(e instanceof Error ? e.message : e) });
     }
   });
+  /** Backup files a browser may fetch through the launcher, by ticket (in memory: a restart ends them). */
+  const downloads = new Map<
+    string,
+    { launchId: string; bucket: "chain" | "mastodon"; key: string; file: string; expires: number }
+  >();
+  /** A ticket's address: the file through the launcher, which picks up where the bucket cuts a response short. */
+  const saveUrl = (d: { launchId: string; bucket: "chain" | "mastodon"; key: string; file: string; expiresAt: string }): string => {
+    for (const [t, old] of downloads) if (old.expires < Date.now()) downloads.delete(t);
+    const ticket = randomBytes(24).toString("hex");
+    downloads.set(ticket, { launchId: d.launchId, bucket: d.bucket, key: d.key, file: d.file, expires: Date.parse(d.expiresAt) });
+    return `/api/download/${ticket}`;
+  };
+  app.get("/api/download/:ticket", async (req, reply) => {
+    const d = downloads.get((req.params as { ticket: string }).ticket);
+    const launch = d && d.expires > Date.now() ? deps.db.getLaunch(d.launchId) : undefined;
+    if (!d || !launch) return reply.status(404).send({ error: "this download link has expired: ask for a new one in the backups dialog" });
+    const storage = d.bucket === "chain" ? fleet.dataBackupBucket(launch) : fleet.mastodonBackupBucket(launch);
+    if (!storage) return reply.status(409).send({ error: "the backup bucket is no longer set" });
+    let size: number;
+    try {
+      size = await s3ObjectSize(storage, d.key);
+    } catch (e) {
+      return reply.status(502).send({ error: String(e instanceof Error ? e.message : e) });
+    }
+    const body = Readable.from(s3ObjectStream(storage, d.key, size));
+    body.on("error", (e) => app.log.warn(`download of ${d.file}: ${String(e instanceof Error ? e.message : e)}`));
+    return reply
+      .type("application/octet-stream")
+      .header("content-length", size)
+      .header("content-disposition", `attachment; filename="${d.file}"`)
+      .send(body);
+  });
   app.get("/api/fleet/:launchId/data-backups/:name/download", async (req, reply) => {
     const { launchId, name } = req.params as { launchId: string; name: string };
     const launch = deps.db.getLaunch(launchId);
     if (!launch) return reply.status(404).send({ error: "launch not found" });
     if (denyForeign(req, reply, launch)) return;
     try {
-      return fleet.dataBackupDownload(launch, name);
+      const { key, ...link } = fleet.dataBackupDownload(launch, name);
+      return { ...link, saveUrl: saveUrl({ launchId, bucket: "chain", key, file: name, expiresAt: link.expiresAt }) };
     } catch (e) {
       return reply.status(409).send({ error: String(e instanceof Error ? e.message : e) });
     }
@@ -1882,8 +1915,6 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
     }
   });
 
-  /** Backup files a browser may fetch through the launcher, by ticket (in memory: a restart ends them). */
-  const downloads = new Map<string, { launchId: string; key: string; file: string; expires: number }>();
   // Mastodon backups (mastodon-backup.ts): back up now, schedule, bucket,
   // restore in place
   app.post("/api/fleet/:launchId/mastodon-backup", async (req, reply) => {
@@ -1953,41 +1984,16 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
     if (denyForeign(req, reply, launch)) return;
     try {
       const links = fleet.mastodonBackupDownload(launch, name);
-      const expires = Date.parse(links.expiresAt);
-      for (const [t, d] of downloads) if (d.expires < Date.now()) downloads.delete(t);
       return {
         ...links,
-        files: links.files.map(({ key, ...f }) => {
-          const ticket = randomBytes(24).toString("hex");
-          downloads.set(ticket, { launchId, key, file: f.file, expires });
-          // saveUrl: the same file through the launcher, which picks up
-          // where the bucket cuts a response short
-          return { ...f, saveUrl: `/api/download/${ticket}` };
-        }),
+        files: links.files.map(({ key, ...f }) => ({
+          ...f,
+          saveUrl: saveUrl({ launchId, bucket: "mastodon", key, file: f.file, expiresAt: links.expiresAt }),
+        })),
       };
     } catch (e) {
       return reply.status(409).send({ error: String(e instanceof Error ? e.message : e) });
     }
-  });
-  app.get("/api/download/:ticket", async (req, reply) => {
-    const d = downloads.get((req.params as { ticket: string }).ticket);
-    const launch = d && d.expires > Date.now() ? deps.db.getLaunch(d.launchId) : undefined;
-    if (!d || !launch) return reply.status(404).send({ error: "this download link has expired: ask for a new one in the backups dialog" });
-    const storage = fleet.mastodonBackupBucket(launch);
-    if (!storage) return reply.status(409).send({ error: "Mastodon has no backup bucket" });
-    let size: number;
-    try {
-      size = await s3ObjectSize(storage, d.key);
-    } catch (e) {
-      return reply.status(502).send({ error: String(e instanceof Error ? e.message : e) });
-    }
-    const body = Readable.from(s3ObjectStream(storage, d.key, size));
-    body.on("error", (e) => app.log.warn(`download of ${d.file}: ${String(e instanceof Error ? e.message : e)}`));
-    return reply
-      .type("application/octet-stream")
-      .header("content-length", size)
-      .header("content-disposition", `attachment; filename="${d.file}"`)
-      .send(body);
   });
   app.delete("/api/fleet/:launchId/mastodon-backups/:name", async (req, reply) => {
     const { launchId, name } = req.params as { launchId: string; name: string };
