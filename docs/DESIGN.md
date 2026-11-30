@@ -973,7 +973,10 @@ on devnet in 2026-10). The node image must carry `s5cmd`,
 - **Backup** (`data-backup` op, "chain backups…" → Back up now, or a daily /
   weekly schedule that only runs when a sentry other than sentry-0
   exists, and that also runs at once after a node upgrade, halt-upgrade or
-  reset, which leave no usable backup until the next one): the source is the sentry chosen under "copy from" in the dialog
+  reset, which leave no usable backup until the next one; never while the
+  chain nodes run different images, when the fleet is partway through an
+  upgrade and a node on the old image answers its RPC without following the
+  chain): the source is the sentry chosen under "copy from" in the dialog
   (`data-backup-source:<launch>`; a schedule never takes a chosen sentry-0),
   else the highest-numbered sentry other than sentry-0,
   else sentry-0 after a confirm (its public endpoints and the validator's
@@ -2132,7 +2135,17 @@ consensus-breaking upgrades, a guided coordinated flow: the user supplies a
 halt height, the conductor sets `halt-height` in `app.toml` across all
 nodes over SSH, waits for the chain to halt there, then updates every image
 and restarts validators near-simultaneously (same >2/3 rule as launch step
-20). When the release is installed by a scheduled x/upgrade plan (a
+20). The swap sends the validators' manifests before the sentries', gives
+every node its push whatever happened to the one before it, and waits out a
+provider that has not seen the update yet (the retrying push the rolling
+flow uses): the chain resumes on the validators alone, so a sentry whose
+provider refuses its manifest fails the step without keeping the chain
+halted, and a retry sends only the nodes still owed. When every deployment
+already carries the new version on-chain and the launcher holds no record of
+the tx (signed and broadcast, its hash lost to a conductor restart), the
+swap signs nothing and goes on, since Akash refuses an update to the version
+a deployment already has. All three were met on the testnet on 2026-11-30.
+When the release is installed by a scheduled x/upgrade plan (a
 governance or council upgrade), the user also names the plan: the chain then
 halts itself at the plan height, and the conductor leaves `halt-height` alone
 and waits for every node's `UPGRADE "<name>" NEEDED at height: <h>` line

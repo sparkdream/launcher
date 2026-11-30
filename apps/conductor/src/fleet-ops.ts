@@ -4173,8 +4173,7 @@ async function swapNodeImages(
   extraMsgs: (owner: string) => Promise<Msg[]>,
 ): Promise<string[]> {
   const owner = ctx.db.getLaunch(ctx.launchId)!.owner;
-  const msgs: Msg[] = [];
-  const manifests: Array<{ row: FleetComponentRow; json: string }> = [];
+  const items: Array<{ row: FleetComponentRow; json: string; hash: string }> = [];
   for (const row of rows) {
     const sdlPath = sdlPathFor(ctx, row.key);
     let sdl = fs.readFileSync(sdlPath, "utf8");
@@ -4183,24 +4182,88 @@ async function swapNodeImages(
     const artifacts = sdlArtifacts(loadSdl(sdlPath));
     const json = artifacts.manifestJson;
     fs.writeFileSync(path.join(ctx.dirs.sdl, `${row.key}.manifest.json`), json);
-    manifests.push({ row, json });
-    msgs.push({
-      typeUrl: TypeUrl.UpdateDeployment,
-      value: {
-        id: { owner, dseq: row.dseq },
-        hash: Buffer.from(artifacts.hash).toString("base64"),
-      },
-    });
+    items.push({ row, json, hash: Buffer.from(artifacts.hash).toString("base64") });
   }
-  msgs.push(...(await extraMsgs(owner)));
-  // one batched tx: all nodes move together
-  await ctx.requireTx(txStep, msgs);
+  if (await signedOutOfSight(ctx, owner, txStep, items)) {
+    // The update is on-chain and the launcher holds no record of the tx: it
+    // was signed and broadcast, and its hash never came back (seen live on
+    // 2026-11-30, a conductor restart between the wallet's broadcast and its
+    // report). Asking again cannot work, since Akash refuses an update to
+    // the version a deployment already carries ("Invalid: deployment hash"),
+    // so the step would sit on a signature that can never be given.
+    ctx.db.discardUnsignedPendingTx(ctx.launchId, txStep);
+    ctx.log(`${txStep}: every deployment already carries the new version on-chain; nothing to sign`);
+  } else {
+    // one batched tx: all nodes move together
+    await ctx.requireTx(txStep, [
+      ...items.map((it) => ({
+        typeUrl: TypeUrl.UpdateDeployment,
+        value: { id: { owner, dseq: it.row.dseq }, hash: it.hash },
+      })),
+      ...(await extraMsgs(owner)),
+    ]);
+  }
   const cert = loadCert(ctx);
-  for (const { row, json } of manifests) {
-    await ctx.services.provider.sendManifest(cert, row.host_uri, row.dseq, json);
-    ctx.db.updateComponentRuntime(ctx.launchId, row.key, { image: image(row) });
+  // Nodes that took the manifest in an earlier run of this step: a retry
+  // leaves them alone and only sends what is still owed.
+  const pushedKey = `swap-pushed:${ctx.launchId}:${txStep}`;
+  const pushed = new Set<string>(JSON.parse(ctx.db.getSetting(pushedKey) ?? "[]") as string[]);
+  // Validators first, and every node gets its push whatever happened to the
+  // one before it. The chain resumes on the validators alone, so a sentry
+  // whose provider refuses its manifest must not keep the chain halted. On
+  // 2026-11-30 the testnet's serving sentry was sent first, its provider
+  // answered 422, and the validator behind it was never sent at all.
+  const ordered = [...items].sort(
+    (a, b) => Number(b.row.key.startsWith("val-")) - Number(a.row.key.startsWith("val-")),
+  );
+  const failed: string[] = [];
+  for (const { row, json } of ordered) {
+    if (pushed.has(row.key)) continue;
+    try {
+      // pushManifest waits out a provider that has not seen the update yet:
+      // a single PUT five seconds after the tx is a race the provider loses
+      // often enough
+      await pushManifest(ctx, cert, row.key, row.host_uri, row.dseq, json);
+      ctx.db.updateComponentRuntime(ctx.launchId, row.key, { image: image(row) });
+      pushed.add(row.key);
+      ctx.db.setSetting(pushedKey, JSON.stringify([...pushed]));
+    } catch (e) {
+      const why = e instanceof Error ? e.message : String(e);
+      ctx.log(`${row.key}: ${why}`);
+      failed.push(why.startsWith(`${row.key}:`) ? why : `${row.key}: ${why}`);
+    }
   }
-  return manifests.map((m) => m.row.key);
+  if (failed.length > 0) {
+    const took = ordered.filter((it) => pushed.has(it.row.key)).map((it) => it.row.key);
+    throw new Error(
+      (took.length > 0 ? `${took.join(", ")} took the new manifest and will not be sent it again. ` : "") +
+        `Not updated: ${failed.join("; ")}`,
+    );
+  }
+  ctx.db.deleteSetting(pushedKey);
+  return items.map((m) => m.row.key);
+}
+
+/**
+ * Whether a swap's update tx is already on-chain without the launcher knowing
+ * it: no confirmed (or signed, still confirming) row for the step, yet every
+ * deployment carries the version about to be signed. An LCD that does not
+ * answer says nothing, and the ordinary signature is asked for.
+ */
+async function signedOutOfSight(
+  ctx: StepCtx,
+  owner: string,
+  txStep: string,
+  items: Array<{ row: FleetComponentRow; hash: string }>,
+): Promise<boolean> {
+  if (items.length === 0) return false;
+  const status = ctx.db.getPendingTx(ctx.launchId, txStep)?.status;
+  if (status === "confirmed" || status === "signed") return false;
+  for (const it of items) {
+    const onChain = await ctx.services.api.deploymentInfo(owner, it.row.dseq).catch(() => undefined);
+    if (!onChain?.hash || onChain.hash !== it.hash) return false;
+  }
+  return true;
 }
 
 /** Put the op's recorded spec images back where the op replaced them. */

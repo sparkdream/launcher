@@ -293,6 +293,12 @@ describe("taking a chain-data backup", () => {
     const nodes = w.db.createFleetOp("fl", "upgrade", { components: ["sentry-0", "sentry-1", "val-0"] });
     w.db.setFleetOpStatus(nodes, "done");
     expect(w.fleet.dataBackupDue("fl")).toBe(true);
+    // not while the nodes run different images: the upgrade is not over
+    const was = row(w, "val-0").image!;
+    w.db.updateComponentRuntime("fl", "val-0", { image: "sparkdreamnft/sparkdreamd-testnet-ssh:v0.0.1" });
+    expect(w.fleet.dataBackupDue("fl")).toBe(false);
+    w.db.updateComponentRuntime("fl", "val-0", { image: was });
+    expect(w.fleet.dataBackupDue("fl")).toBe(true);
     w.fleet.requestDataBackup(w.db.getLaunch("fl")!, { auto: true });
     expect((await driveOps(w)).status).toBe("completed");
     expect(w.fleet.dataBackupDue("fl")).toBe(false);
@@ -701,6 +707,107 @@ describe("the copy a halt upgrade keeps of the chain's state before it", () => {
     expect(w.services.rpc.chainHalted).toBe(false);
     for (const c of nodes(w)) expect(c.image).toBe(image);
     expect(w.services.ssh.started.has(id)).toBe(true);
+    expect(w.db.listFleetOps("fl").find((o) => o.id === opId)!.status).toBe("done");
+    w.db.close();
+  }, 240_000);
+
+  const refusal = (dseq: string) =>
+    new Error(`provider PUT /deployment/${dseq}/manifest: HTTP 422 manifest version validation failed`);
+
+  it("waits out a provider slow to see the update, and sends the validators first", async () => {
+    const w = await launched();
+    const seen = new Set<string>();
+    const order: string[] = [];
+    const realPush = w.services.provider.sendManifest.bind(w.services.provider);
+    w.services.provider.sendManifest = async (...args: Parameters<typeof realPush>) => {
+      // every node's first PUT comes before its provider has seen the tx
+      if (args[3]?.includes(image) && !seen.has(args[2])) {
+        seen.add(args[2]);
+        throw refusal(args[2]);
+      }
+      await realPush(...args);
+      if (args[3]?.includes(image)) order.push(nodes(w).find((c) => c.dseq === args[2])!.key);
+    };
+    const opId = w.fleet.requestHaltUpgrade(w.db.getLaunch("fl")!, image, 10);
+    const result = await driveOps(w);
+    expect(result.failedStep, w.db.getStep("fl", result.failedStep ?? "")?.error ?? "").toBeUndefined();
+    expect(w.db.listFleetOps("fl").find((o) => o.id === opId)!.status).toBe("done");
+    for (const c of nodes(w)) expect(c.image).toBe(image);
+    // the swap's sentry (sentry-0) after every validator; the held one last, in its own step
+    const firstSentry = order.findIndex((k) => k.startsWith("sentry-"));
+    expect(firstSentry).toBeGreaterThan(0);
+    expect(order.slice(0, firstSentry).every((k) => k.startsWith("val-"))).toBe(true);
+    w.db.close();
+  }, 240_000);
+
+  it("a sentry whose provider refuses its manifest does not keep the validators back", async () => {
+    const w = await launched();
+    const stuck = row(w, "sentry-0").dseq;
+    let refusing = true;
+    const sent: string[] = [];
+    const realPush = w.services.provider.sendManifest.bind(w.services.provider);
+    w.services.provider.sendManifest = async (...args: Parameters<typeof realPush>) => {
+      if (refusing && args[2] === stuck) throw refusal(stuck);
+      await realPush(...args);
+      if (args[3]?.includes(image)) sent.push(nodes(w).find((c) => c.dseq === args[2])!.key);
+    };
+    const opId = w.fleet.requestHaltUpgrade(w.db.getLaunch("fl")!, image, 10);
+    const result = await driveOps(w);
+    expect(result.failedStep).toBe(`op${opId}:update-all`);
+    const error = w.db.getStep("fl", `op${opId}:update-all`)!.error!;
+    expect(error).toContain("Not updated: sentry-0");
+    expect(error).toContain("took the new manifest");
+    const vals = nodes(w).filter((c) => c.key.startsWith("val-"));
+    expect(vals.length).toBeGreaterThan(0);
+    for (const v of vals) expect(v.image).toBe(image);
+    expect(row(w, "sentry-0").image).not.toBe(image);
+    expect(sent).toEqual(vals.map((v) => v.key));
+
+    // the provider recovers: a retry sends the sentry alone, with no new signature
+    refusing = false;
+    const signedBefore = w.signer.signed.length;
+    const again = await driveOps(w);
+    expect(again.failedStep, w.db.getStep("fl", again.failedStep ?? "")?.error ?? "").toBeUndefined();
+    expect(sent.filter((k) => k.startsWith("val-"))).toEqual(vals.map((v) => v.key));
+    expect(sent).toContain("sentry-0");
+    for (const c of nodes(w)) expect(c.image).toBe(image);
+    // only the held sentry's own update was signed after the retry
+    expect(w.signer.signed.slice(signedBefore).flat().filter((m) => m.typeUrl.endsWith("MsgUpdateDeployment"))).toHaveLength(1);
+    expect(w.db.listFleetOps("fl").find((o) => o.id === opId)!.status).toBe("done");
+    w.db.close();
+  }, 240_000);
+
+  it("asks for no second signature when the update reached the chain and its hash never came back", async () => {
+    const w = await launched();
+    // the chain keeps each deployment's version, as Akash does
+    const land = (msgs: { typeUrl: string; value: any }[]) => {
+      for (const m of msgs) {
+        if (m.typeUrl.endsWith("MsgUpdateDeployment")) w.services.api.deploymentHashes.set(String(m.value.id.dseq), m.value.hash);
+      }
+    };
+    let lost = false;
+    const realSign = w.signer.sign.bind(w.signer);
+    w.signer.sign = async (msgs) => {
+      land(msgs as { typeUrl: string; value: any }[]);
+      if (!lost && msgs.filter((m) => m.typeUrl.endsWith("MsgUpdateDeployment")).length > 1) {
+        // broadcast and confirmed, but the launcher never hears of it
+        lost = true;
+        throw new Error("the conductor restarted before the wallet reported the tx");
+      }
+      return realSign(msgs);
+    };
+    const opId = w.fleet.requestHaltUpgrade(w.db.getLaunch("fl")!, image, 10);
+    await expect(driveOps(w)).rejects.toThrow(/restarted before the wallet/);
+    expect(w.db.getPendingTx("fl", `op${opId}:update-all`)!.status).toBe("pending");
+
+    const signedBefore = w.signer.signed.length;
+    const result = await driveOps(w);
+    expect(result.failedStep, w.db.getStep("fl", result.failedStep ?? "")?.error ?? "").toBeUndefined();
+    expect(w.db.getPendingTx("fl", `op${opId}:update-all`)).toBeUndefined();
+    // the only update signed afterwards is the held sentry's
+    const updates = w.signer.signed.slice(signedBefore).flat().filter((m) => m.typeUrl.endsWith("MsgUpdateDeployment"));
+    expect(updates).toHaveLength(1);
+    for (const c of nodes(w)) expect(c.image).toBe(image);
     expect(w.db.listFleetOps("fl").find((o) => o.id === opId)!.status).toBe("done");
     w.db.close();
   }, 240_000);

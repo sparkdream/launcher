@@ -4364,6 +4364,17 @@ export class FleetService {
     if (this.db.listIncidents(launchId, 0).length > 0) return false;
     const source = this.backupSourceFor(launchId, { auto: true });
     if (!source || source.key === servingSentry(this.db, launchId)) return false;
+    // nor while the chain nodes run different images: the fleet is partway
+    // through an upgrade, and the nodes still on the old image answer their
+    // RPC and count as healthy without following the chain. On 2026-11-30
+    // the backup an upgrade triggers stopped the testnet's one upgraded
+    // sentry while the serving one sat on the old image at the halt height.
+    const nodeImages = new Set(
+      (this.db.listFleetComponents(launchId) as FleetComponentRow[])
+        .filter((c) => /^(val|sentry)-\d+$/.test(c.key) && c.state === "active")
+        .map((c) => c.image),
+    );
+    if (nodeImages.size > 1) return false;
     // a backup that never passed its check does not count as taken
     // (nor does a kept pre-upgrade copy: no node starts from it)
     const last = dataBackups(this.db, launchId).find((r) => r.verified && !r.kept);
