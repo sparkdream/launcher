@@ -254,11 +254,19 @@ export class FetchRpcProber implements RpcProber {
   }
 
   async httpOk(url: string): Promise<boolean> {
-    try {
-      const res = await fetch(url, { signal: AbortSignal.timeout(10_000) });
-      return res.ok;
-    } catch {
-      return false;
+    // one more try after a failed connection (not after an HTTP answer): a
+    // lone dropped handshake or reset keep-alive socket is this machine's
+    // network, not the service, and the monitor reports what this returns.
+    // Not after the 10s timeout: that one is slow enough already, and a
+    // second would stretch a monitor pass past its 45s cadence
+    for (let attempt = 0; ; attempt++) {
+      try {
+        const res = await fetch(url, { signal: AbortSignal.timeout(10_000) });
+        return res.ok;
+      } catch (e) {
+        if (attempt >= 1 || (e as Error).name === "TimeoutError") return false;
+        await new Promise((r) => setTimeout(r, 2_000));
+      }
     }
   }
 

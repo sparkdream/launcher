@@ -1,5 +1,6 @@
 import path from "node:path";
 import fs from "node:fs";
+import net from "node:net";
 import { fileURLToPath } from "node:url";
 import fastifyStatic from "@fastify/static";
 import { ConductorDb } from "./db.js";
@@ -11,6 +12,22 @@ import { akashOutageProbe, DEFAULT_AKASH_LCDS, DEFAULT_AKASH_RPCS, parseLcds } f
 import { SshSignerHost, SystemdSignerHost } from "./local-signer.js";
 import { AkashUnattendedChain, UNATTENDED_FEE_DENOM } from "./unattended.js";
 import { CloudflareDns, cloudflareToken } from "./dns.js";
+
+/**
+ * How long a connection to one address may take before Node gives up on it
+ * and tries the host's next address. Node's default is 250 ms, and on this
+ * machine the next address is always an IPv6 one it cannot route (it fails
+ * at once with ENETUNREACH), so an IPv4 handshake that took longer than
+ * that failed the whole request with ETIMEDOUT. A handshake whose first SYN
+ * is lost takes a second or more (the kernel resends it after 1s), and
+ * during a monitor pass, which opens dozens of connections at once, that
+ * happened often enough to report healthy Cloudflare-fronted services
+ * (frontend, explorer, Mastodon...) as down in bursts while they answered
+ * curl and a browser (2026-12-01: 48 false outages in 90 minutes, two of
+ * them "fixed" by auto-recovery restarting a healthy explorer and frontend). Undici's
+ * fetch and ssh2 both connect through net, so this one default covers them.
+ */
+net.setDefaultAutoSelectFamilyAttemptTimeout(5_000);
 
 /**
  * Conductor entrypoint. Env:
