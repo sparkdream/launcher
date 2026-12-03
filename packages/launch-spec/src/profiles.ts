@@ -84,7 +84,7 @@ const MASTODON_STREAMING_IMAGE = "ghcr.io/mastodon/mastodon-streaming:v4.7.2";
 const SDAP_IMAGE = `sparkdreamnft/sdap:${VENDORED_CHAIN_VERSION}`;
 // the landing page (the hub repo's Dockerfile: its Vite build behind nginx);
 // versioned on its own, not with the chain
-const HUB_IMAGE = "sparkdreamnft/hub:v1.0.2";
+const HUB_IMAGE = "sparkdreamnft/hub:v1.0.6";
 /** Upstream ntfy: the alerts component runs it unmodified (logins come from env). */
 const NTFY_IMAGE = "binwiederhier/ntfy:v2.28.0";
 // the battle royale game (the battle-royale repo's Dockerfile: game server
