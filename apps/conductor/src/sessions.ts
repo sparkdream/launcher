@@ -23,7 +23,9 @@ import { battleRelayer, battleTargetId } from "./battle.js";
  * SESSION_KEY grant from that account:
  *
  *   scope     one message type (MsgVerifyContent / MsgSubmitFederatedContent /
- *             MsgSubmitCheckpoint), or the game's two (MsgMint, MsgUpdateToken)
+ *             MsgSubmitCheckpoint), the game's two (MsgMint, MsgUpdateToken),
+ *             or for a scanner approved for storage, its checkpoint and
+ *             MsgFlagRemoved
  *   budget    spend_limit: the account pays the daemon's fees, up to this
  *   lifetime  the component's session.days, capped by the chain's
  *             max_expiration
@@ -38,6 +40,8 @@ import { battleRelayer, battleTargetId } from "./battle.js";
  *   - the daemon moved to another deployment: the provider that held the
  *     old key keeps a copy
  *   - a third of the lifetime, budget or exec cap is left
+ *   - the grant does not cover every message the daemon sends (a scanner
+ *     approved for storage after its key was granted)
  *
  * With a launcher-held account every step is local signing, so renewal runs
  * unattended from the monitor (FleetService.sessionsDue → a "sessions" op).
@@ -72,13 +76,64 @@ export function sessionKeyFile(role: SessionRole): string {
 }
 const DAEMON_USER: Record<SessionRole, string> = { verifier: "sdap", bridge: "sdap", scanner: "sdap", battle: "node" };
 
-const MSG_TYPES: Record<SessionRole, string[]> = {
+const CHECKPOINT_MSG = "/sparkdream.service.v1.MsgSubmitCheckpoint";
+const FLAG_REMOVED_MSG = "/sparkdream.storage.v1.MsgFlagRemoved";
+
+export const MSG_TYPES: Record<SessionRole, string[]> = {
   verifier: ["/sparkdream.federation.v1.MsgVerifyContent"],
   bridge: ["/sparkdream.federation.v1.MsgSubmitFederatedContent"],
-  scanner: ["/sparkdream.service.v1.MsgSubmitCheckpoint"],
+  scanner: [CHECKPOINT_MSG],
   // the game mints and edits its tokens; class creation (a burn) stays with the account's own key
   battle: ["/sparkdream.artifact.v1.MsgMint", "/sparkdream.artifact.v1.MsgUpdateToken"],
 };
+
+/**
+ * What the role's key has to cover on this chain. A scanner that x/storage
+ * approved also flags removed files (MsgFlagRemoved) with its session key
+ * (contentscan with CS_STORAGE, the default). A chain without x/storage, or
+ * a scanner not approved there, needs only the checkpoint.
+ */
+async function msgTypesFor(chain: Pick<ChainActor, "rpc">, role: SessionRole, granter: string): Promise<string[]> {
+  if (role !== "scanner") return MSG_TYPES[role];
+  const out = await queryJson(["query", "storage", "approved-scanners"], chain.rpc).catch(() => undefined);
+  const approved = ((out?.scanners ?? []) as Array<{ scanner?: string }>).some((a) => a.scanner === granter);
+  return approved ? [CHECKPOINT_MSG, FLAG_REMOVED_MSG] : MSG_TYPES[role];
+}
+
+/**
+ * x/session's compiled narrow sets (x/session/types/params.go): a key naming
+ * one or two of the daemon types, or only types of one worker profile, may
+ * live to narrow_session_max_expiration; every other key to max_expiration.
+ * The scanner profile arrives with the chain's scanner-session-profile upgrade:
+ * a chain before it refuses that key's narrow lifetime, and the grant is
+ * retried with max_expiration (ensureSession).
+ */
+const NARROW_MSG_TYPES = new Set([
+  CHECKPOINT_MSG,
+  "/sparkdream.federation.v1.MsgSubmitFederatedContent",
+  "/sparkdream.federation.v1.MsgAttestOutbound",
+  "/sparkdream.federation.v1.MsgVerifyContent",
+]);
+const NARROW_PROFILES: Array<Set<string>> = [
+  new Set([
+    "/sparkdream.storage.v1.MsgClaimRequest",
+    "/sparkdream.storage.v1.MsgExtendClaim",
+    "/sparkdream.storage.v1.MsgCompleteRequest",
+    "/sparkdream.storage.v1.MsgDeclineRequest",
+    CHECKPOINT_MSG,
+  ]),
+  new Set([FLAG_REMOVED_MSG, CHECKPOINT_MSG]),
+];
+
+export function isNarrowSession(msgTypes: string[]): boolean {
+  if (msgTypes.length === 0) return false;
+  if (msgTypes.length <= 2 && msgTypes.every((t) => NARROW_MSG_TYPES.has(t))) return true;
+  return NARROW_PROFILES.some((p) => msgTypes.every((t) => p.has(t)));
+}
+
+function sameTypes(a: string[], b: string[]): boolean {
+  return a.length === b.length && a.every((t) => b.includes(t));
+}
 
 /** The component a role's daemon runs in, and the SDL service inside it. */
 function HOST_OF(spec: LaunchSpec, role: SessionRole): { component: string; service: string } {
@@ -103,6 +158,9 @@ export interface SessionRecord {
   expiresAt: string;
   spendLimit: string;
   maxExecCount: number;
+  /** The message types granted. Absent on records from before it was kept,
+   *  which the next sessions op checks against the chain once. */
+  msgTypes?: string[];
   /** Grantees this record replaced whose revoke has not landed yet. */
   pendingRevoke?: string[];
   /** Granted by a wallet, whose signature has not landed yet: the grant is
@@ -198,13 +256,16 @@ export function renewAt(record: SessionRecord): number {
 
 /** Go durations as the CLI prints them ("168h0m0s") or as JSON ("604800s"). */
 /**
- * The longest a launcher key may live. Every role's key is narrow (at most
- * two message types, no allow_self_revoke), so from v1.0.56 the chain lets it
- * run to narrow_session_max_expiration (30 days) instead of the broad
- * max_expiration (7 days); older chains have only max_expiration.
+ * The longest a launcher key may live. A narrow key (isNarrowSession; none
+ * sets allow_self_revoke) may from v1.0.56 run to
+ * narrow_session_max_expiration (30 days); every other key, and every key on
+ * an older chain, to the broad max_expiration (7 days).
  */
-export function sessionCeiling(params: { max_expiration?: unknown; narrow_session_max_expiration?: unknown }): string {
-  return String(params.narrow_session_max_expiration ?? params.max_expiration ?? "168h");
+export function sessionCeiling(
+  params: { max_expiration?: unknown; narrow_session_max_expiration?: unknown },
+  narrow = true,
+): string {
+  return String((narrow ? params.narrow_session_max_expiration : undefined) ?? params.max_expiration ?? "168h");
 }
 
 export function durationMs(value: string): number {
@@ -313,6 +374,7 @@ async function rotationReason(
   record: SessionRecord | undefined,
   dseq: string,
   granter: string,
+  msgTypes: string[],
 ): Promise<string | undefined> {
   if (!record) return "no session yet";
   if (record.granter !== granter || record.chainId !== chain.chainId) return "the account or chain changed";
@@ -320,6 +382,9 @@ async function rotationReason(
   if (Date.now() >= renewAt(record)) return "a third of its lifetime is left";
   const onChain = await querySession(chain, granter, record.grantee);
   if (!onChain) return "the chain no longer has the grant";
+  const covered = (onChain.allowed_msg_types ?? []) as string[];
+  const missing = msgTypes.filter((t) => !covered.includes(t));
+  if (missing.length) return `the grant does not cover ${missing.join(", ")}`;
   return grantWornOut(onChain, record);
 }
 
@@ -487,11 +552,13 @@ async function grantTerms(
   spec: LaunchSpec,
   role: SessionRole,
   chain: ChainActor,
+  msgTypes: string[],
+  narrow = isNarrowSession(msgTypes),
 ): Promise<{ expiresAt: Date; spendLimit: string; maxExecCount: number; chainSpec: LaunchSpec }> {
   // the chain's ceilings bound what may be asked for
   const params = (await queryJson(["query", "session", "params"], chain.rpc)).params ?? {};
   const want = settings(spec, role);
-  const lifetimeMs = Math.min(want.days * 86_400_000, durationMs(sessionCeiling(params)));
+  const lifetimeMs = Math.min(want.days * 86_400_000, durationMs(sessionCeiling(params, narrow)));
   // block time trails the wall clock by a block or two, and create-session
   // rejects anything past block time + max_expiration: stay a little inside
   const expiresAt = new Date(Date.now() + lifetimeMs - 10 * 60_000);
@@ -513,7 +580,7 @@ async function spendableOf(chain: ChainActor, address: string): Promise<bigint> 
  *  auth account, and an account that does not exist cannot sign: the send
  *  creates it, with the fee of the key's acceptance (keyFunding). */
 function grantMsgs(
-  role: SessionRole,
+  msgTypes: string[],
   chain: ChainActor,
   granter: string,
   grantee: string,
@@ -532,7 +599,7 @@ function grantMsgs(
       "@type": "/sparkdream.session.v1.MsgCreateSession",
       granter,
       grantee,
-      allowed_msg_types: MSG_TYPES[role],
+      allowed_msg_types: msgTypes,
       spend_limit: { denom: chain.gasDenom, amount: spendLimit },
       expiration: expiresAt.toISOString().replace(/\.\d{3}Z$/, "Z"),
       max_exec_count: String(maxExecCount),
@@ -562,7 +629,7 @@ export function grantLink(
     execs: String(next.maxExecCount),
     fund: fund.toString(),
   });
-  for (const t of MSG_TYPES[role]) q.append("type", t);
+  for (const t of next.msgTypes ?? MSG_TYPES[role]) q.append("type", t);
   for (const r of revoke) q.append("revoke", r);
   return `${frontend.replace(/\/+$/, "")}/permissions?${q}`;
 }
@@ -584,19 +651,21 @@ async function walletGrant(
   dseq: string,
   record: SessionRecord | undefined,
   reason: string,
+  msgTypes: string[],
 ): Promise<never> {
   const reuse =
     record?.pending &&
     record.granter === granter &&
     record.chainId === chain.chainId &&
     record.dseq === dseq &&
+    sameTypes(record.msgTypes ?? MSG_TYPES[role], msgTypes) &&
     // two thirds of the asked lifetime left: still worth granting as is
     Date.now() < renewAt(record);
   let next: SessionRecord;
   if (reuse) {
     next = record!;
   } else {
-    const { expiresAt, spendLimit, maxExecCount, chainSpec } = await grantTerms(ctx, spec, role, chain);
+    const { expiresAt, spendLimit, maxExecCount, chainSpec } = await grantTerms(ctx, spec, role, chain, msgTypes);
     const w = await Secp256k1HdWallet.generate(24, { prefix: chainSpec.network.bech32Prefix });
     const [account] = await w.getAccounts();
     // a pending record never reached the chain: nothing of it to revoke
@@ -611,6 +680,7 @@ async function walletGrant(
       expiresAt: expiresAt.toISOString(),
       spendLimit,
       maxExecCount,
+      msgTypes,
       pendingRevoke: [...new Set([...(record?.pendingRevoke ?? []), ...previous])],
       pending: true,
     };
@@ -618,7 +688,7 @@ async function walletGrant(
   }
   const revoke = await revokeGrantees(ctx, chain, granter, next.pendingRevoke ?? []);
   const msgs = [
-    ...grantMsgs(role, chain, granter, next.grantee, new Date(next.expiresAt), next.spendLimit, next.maxExecCount),
+    ...grantMsgs(next.msgTypes ?? msgTypes, chain, granter, next.grantee, new Date(next.expiresAt), next.spendLimit, next.maxExecCount),
     ...revoke.map((grantee) => ({ "@type": "/sparkdream.session.v1.MsgRevokeSession", granter, grantee })),
   ];
   const pause = await walletPause(ctx, `session-${role}`, chain, `grant the ${role}'s session key`, msgs, {
@@ -654,15 +724,17 @@ export async function ensureSession(
   const record = readSessions(ctx.dirs.secrets)[role];
   // a wallet grant signed since the pause: rotationReason sees it hold
   const forced = opts.force && !record?.pending;
-  const reason = forced ? "rotation requested" : await rotationReason(chain, record, dseq, granter);
+  const msgTypes = await msgTypesFor(chain, role, granter);
+  const reason = forced ? "rotation requested" : await rotationReason(chain, record, dseq, granter, msgTypes);
 
   if (!reason) {
     // same key, same deployment: re-deliver anyway (cheap), in case the
     // volume was replaced under the same lease
     await deliverKey(ctx, role, record!.mnemonic);
     const left = await revokeGrantees(ctx, chain, granter, record!.pendingRevoke ?? []);
-    if ((record!.pendingRevoke?.length ?? 0) !== left.length || record!.pending) {
-      writeSession(ctx.dirs.secrets, role, { ...record!, pendingRevoke: left, pending: false });
+    // a record from before msgTypes was kept learns what its grant covers
+    if ((record!.pendingRevoke?.length ?? 0) !== left.length || record!.pending || !record!.msgTypes) {
+      writeSession(ctx.dirs.secrets, role, { ...record!, pendingRevoke: left, pending: false, msgTypes: record!.msgTypes ?? msgTypes });
     }
     // a wallet's grant, signed since the pause, waits for the key's consent
     const accepted = await acceptGrant(ctx, spec, role, chain, record!);
@@ -673,9 +745,11 @@ export async function ensureSession(
     return { role, grantee: record!.grantee, granter, expiresAt: record!.expiresAt, rotated: false, accepted };
   }
 
-  if (!chain.signer) return walletGrant(ctx, spec, role, chain, granter, dseq, record, reason);
+  if (!chain.signer) return walletGrant(ctx, spec, role, chain, granter, dseq, record, reason, msgTypes);
 
-  const { expiresAt, spendLimit, maxExecCount, chainSpec } = await grantTerms(ctx, spec, role, chain);
+  const terms = await grantTerms(ctx, spec, role, chain, msgTypes);
+  const { spendLimit, maxExecCount, chainSpec } = terms;
+  let expiresAt = terms.expiresAt;
   // the grant sends 1 unit and pays a fee: bonded funds do not count, so a
   // freshly bonded account can be short; ask for a top-up rather than fail
   const have = await spendableOf(chain, granter);
@@ -698,7 +772,19 @@ export async function ensureSession(
   {
     const [account] = await w.getAccounts();
     const grantee = account!.address;
-    await sendTx(ctx, chain, `${chain.chainId}-session-${role}`, grantMsgs(role, chain, granter, grantee, expiresAt, spendLimit, maxExecCount));
+    const grant = () =>
+      sendTx(ctx, chain, `${chain.chainId}-session-${role}`, grantMsgs(msgTypes, chain, granter, grantee, expiresAt, spendLimit, maxExecCount));
+    try {
+      await grant();
+    } catch (e) {
+      // a worker profile newer than the chain (the scanner's, before the
+      // scanner-session-profile upgrade): the chain allows this key only
+      // max_expiration. The refused tx changed nothing but its fee.
+      if (!isNarrowSession(msgTypes) || !/exceeds max_expiration/.test(String(e))) throw e;
+      ctx.log(`session: ${chain.chainId} does not count the ${role} key (${msgTypes.join(", ")}) as narrow yet; granting it for max_expiration`);
+      ({ expiresAt } = await grantTerms(ctx, spec, role, chain, msgTypes, false));
+      await grant();
+    }
     const replaced = [
       ...(record?.pendingRevoke ?? []),
       ...(record && record.granter === granter && record.chainId === chain.chainId ? [record.grantee] : []),
@@ -713,6 +799,7 @@ export async function ensureSession(
       expiresAt: expiresAt.toISOString(),
       spendLimit,
       maxExecCount,
+      msgTypes,
       pendingRevoke: replaced,
     };
     // recorded before delivery: a failure from here on retries with this key
@@ -766,7 +853,8 @@ export function sessionsDue(db: ConductorDb, launchId: string, secretsDir: strin
     if (!row) continue;
     const record = records[role];
     // a revoke that failed is retried by the next renewal, not by its own op
-    if (!record || record.dseq !== row.dseq || Date.now() >= renewAt(record)) return true;
+    // a record without msgTypes predates the coverage check: one op checks it
+    if (!record || record.dseq !== row.dseq || Date.now() >= renewAt(record) || !record.msgTypes) return true;
   }
   for (const role of Object.keys(records) as SessionRole[]) {
     const running = rows.some((c) => c.key === HOST_OF(spec, role).component && c.state !== "closed");

@@ -33,6 +33,8 @@ export interface StubChain {
   sessions?: Record<string, Record<string, any>>;
   /** grantee -> granters it accepted a grant from (no consent needed again). */
   allowedGranters?: Record<string, string[]>;
+  /** x/storage approved scanners (their operator addresses). */
+  approvedScanners?: string[];
   /** x/artifact classes, in creation order (the game's). */
   classes?: Array<{ id: string; owner: string; symbol: string; name: string; signer?: string }>;
   peers: Record<string, Record<string, unknown>>;
@@ -61,9 +63,12 @@ export interface StubState {
   /** x/rep invitations, by id as the chain numbers them. */
   invitations?: Record<string, { id: string; inviter: string; invitee_address: string; staked_dream: string; status?: string; signer?: string }>;
   /** x/session narrow_session_max_expiration as the CLI prints it (default
-   *  30 days): the ceiling for the launcher's keys, which are all narrow.
+   *  30 days): the ceiling for narrow keys (x/session IsNarrowSession).
    *  max_expiration (broad keys) stays at 7 days. */
   sessionMaxExpiration?: string;
+  /** A chain from before the scanner worker profile (scanner-session-profile):
+   *  a key naming MsgFlagRemoved and the checkpoint is broad. */
+  noScannerProfile?: boolean;
   /** `query artifact classes-by-owner` fails as sparkdreamd v1.0.55 did:
    *  the chain answers, the CLI cannot print it. */
   classesUnprintable?: boolean;
@@ -149,6 +154,19 @@ if (a0 === "query" && a1 === "session" && a2 === "session") {
   if (!g) fail("rpc error: code = Unknown desc = no active session for (granter, grantee) pair: unknown request");
   out({ session: g });
 }
+if (a0 === "query" && a1 === "storage" && a2 === "approved-scanners") {
+  out({ scanners: (chain.approvedScanners || []).map((scanner) => ({ scanner, controller: "sprkdrm1opspolicy", height: "1", stale: false })) });
+}
+// x/session IsNarrowSession: 1-2 daemon types, or only one profile's types
+const NARROW = ["/sparkdream.service.v1.MsgSubmitCheckpoint", "/sparkdream.federation.v1.MsgSubmitFederatedContent",
+  "/sparkdream.federation.v1.MsgAttestOutbound", "/sparkdream.federation.v1.MsgVerifyContent"];
+const PROFILES = () => [
+  ["/sparkdream.storage.v1.MsgClaimRequest", "/sparkdream.storage.v1.MsgExtendClaim", "/sparkdream.storage.v1.MsgCompleteRequest",
+    "/sparkdream.storage.v1.MsgDeclineRequest", "/sparkdream.service.v1.MsgSubmitCheckpoint"],
+  ...(st.noScannerProfile ? [] : [["/sparkdream.storage.v1.MsgFlagRemoved", "/sparkdream.service.v1.MsgSubmitCheckpoint"]]),
+];
+const isNarrow = (types) => types.length > 0 &&
+  ((types.length <= 2 && types.every((t) => NARROW.includes(t))) || PROFILES().some((p) => types.every((t) => p.includes(t))));
 if (a0 === "query" && a1 === "session" && a2 === "params") {
   out({ params: { max_expiration: "168h0m0s", narrow_session_max_expiration: st.sessionMaxExpiration || "720h0m0s", max_spend_limit_amount: "100000000", max_exec_count: "10000" } });
 }
@@ -235,7 +253,8 @@ if (a0 === "tx" && a1 === "broadcast") {
       chain.sessions ||= {};
       const k = m.granter + "/" + m.grantee;
       if (chain.sessions[k]) throw new Error("session already exists for (granter, grantee) pair");
-      if (Date.parse(m.expiration) > Date.now() + sessionMaxMs()) throw new Error("requested expiration exceeds max_expiration");
+      const cap = isNarrow(m.allowed_msg_types || []) ? sessionMaxMs() : Math.min(sessionMaxMs(), 7 * 86400000);
+      if (Date.parse(m.expiration) > Date.now() + cap) throw new Error("requested expiration exceeds max_expiration: at most " + cap / 1000 + "s for this session");
       if (BigInt(m.spend_limit.amount) > 100000000n) throw new Error("requested spend limit exceeds max_spend_limit_amount");
       // SES-102: a grant from a granter the grantee has not allowed waits for its consent
       const allowed = ((chain.allowedGranters || {})[m.grantee] || []).includes(m.granter);

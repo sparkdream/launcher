@@ -11,6 +11,7 @@ import { allSteps } from "../src/index.js";
 import { FleetService } from "../src/fleet.js";
 import { buildOpSteps, buildPreLaunchOpSteps } from "../src/fleet-ops.js";
 import { readSessions } from "../src/sessions.js";
+import { writeSecretFile } from "../src/secrets.js";
 import { fakeServices, FakeSigner } from "./fakes.js";
 import { chainStub, withStub } from "./chain-stub.js";
 
@@ -187,6 +188,96 @@ describe("scanner added to a running fleet", () => {
     expect((await runOps()).status).toBe("completed");
     const after = (Object.values(chain.state().chains)[0] as any).operators[`${operator}/content-scanner`];
     expect(after.metadata).toBe(want);
+    db.close();
+  }, 240_000);
+});
+
+describe("a scanner approved for storage", () => {
+  const CHECKPOINT = "/sparkdream.service.v1.MsgSubmitCheckpoint";
+  const FLAG = "/sparkdream.storage.v1.MsgFlagRemoved";
+
+  async function launchedScanner(chain: ReturnType<typeof chainStub>) {
+    const work = tmp();
+    const db = new ConductorDb(path.join(work, "state.db"));
+    const services = fakeServices();
+    const s = spec({ enabled: true, domain: FEED });
+    chain.edit((st) => (st.defaultBalances = { [s.token.baseDenom]: "2000000000" }));
+    db.createLaunch("fl", JSON.stringify(s), "akash1owner");
+    expect((await withStub(chain, () => runWithSigner(db, "fl", s, work, allSteps(), services, new FakeSigner()))).status).toBe("completed");
+    const fleet = new FleetService(db, services, work);
+    fleet.materialize("fl");
+    const dirs = launchDirs(work, "fl");
+    const runOps = () =>
+      withStub(chain, () =>
+        runWithSigner(db, "fl", s, work, [...buildPreLaunchOpSteps(db, "fl"), ...allSteps(), ...buildOpSteps(db, "fl")], services, new FakeSigner()),
+      );
+    const operator = fs.readFileSync(path.join(dirs.secrets, "scanner-operator.address"), "utf8").trim();
+    return { db, services, fleet, dirs, runOps, operator };
+  }
+  const grantOf = (chain: ReturnType<typeof chainStub>, grantee: string) =>
+    Object.values(chain.state().chains).flatMap((c: any) => Object.values(c.sessions ?? {})).find((g: any) => g.grantee === grantee) as any;
+  const lifetime = (r: { createdAt: string; expiresAt: string }) => Date.parse(r.expiresAt) - Date.parse(r.createdAt);
+
+  it("rotates a checkpoint-only key to one that also flags removed files, for 30 days on a chain with the scanner profile", async () => {
+    const chain = chainStub();
+    const { db, services, fleet, dirs, runOps, operator } = await launchedScanner(chain);
+    const old = readSessions(dirs.secrets).scanner!;
+    expect(old.msgTypes).toEqual([CHECKPOINT]);
+    expect(await fleet.sessionsDue("fl")).toBe(false);
+
+    // approved after its key was granted: the key no longer covers what the worker sends
+    chain.edit((st) => ((Object.values(st.chains)[0] as any).approvedScanners = [operator]));
+    fleet.requestSessions(db.getLaunch("fl")!);
+    const done = await runOps();
+    expect(done.reason ?? "").toBe("");
+    expect(done.status).toBe("completed");
+
+    const fresh = readSessions(dirs.secrets).scanner!;
+    expect(fresh.grantee).not.toBe(old.grantee);
+    expect(fresh.msgTypes).toEqual([CHECKPOINT, FLAG]);
+    expect(grantOf(chain, fresh.grantee)).toMatchObject({ signer: "scanner-operator", allowed_msg_types: [CHECKPOINT, FLAG] });
+    expect(grantOf(chain, old.grantee)).toBeUndefined();
+    expect(lifetime(fresh)).toBeGreaterThan(29 * 86_400_000);
+    const dseq = db.listFleetComponents("fl").find((c) => c.key === "scanner")!.dseq;
+    expect(services.provider.sessionKeys.get(`${dseq}/scanner`)).toBe(fresh.mnemonic);
+    db.close();
+  }, 240_000);
+
+  it("grants it for max_expiration on a chain from before the scanner profile", async () => {
+    const chain = chainStub();
+    const { db, fleet, dirs, runOps, operator } = await launchedScanner(chain);
+    const old = readSessions(dirs.secrets).scanner!;
+    chain.edit((st) => {
+      st.noScannerProfile = true;
+      (Object.values(st.chains)[0] as any).approvedScanners = [operator];
+    });
+    fleet.requestSessions(db.getLaunch("fl")!);
+    const done = await runOps();
+    expect(done.reason ?? "").toBe("");
+    expect(done.status).toBe("completed");
+
+    const fresh = readSessions(dirs.secrets).scanner!;
+    expect(fresh.grantee).not.toBe(old.grantee);
+    expect(grantOf(chain, fresh.grantee).allowed_msg_types).toEqual([CHECKPOINT, FLAG]);
+    expect(lifetime(fresh)).toBeLessThanOrEqual(7 * 86_400_000);
+    expect(lifetime(fresh)).toBeGreaterThan(6 * 86_400_000);
+    db.close();
+  }, 240_000);
+
+  it("checks a record from before message types were kept once, and keeps a key that covers them", async () => {
+    const chain = chainStub();
+    const { db, fleet, dirs, runOps } = await launchedScanner(chain);
+    const all = readSessions(dirs.secrets);
+    const before = all.scanner!;
+    delete all.scanner!.msgTypes;
+    writeSecretFile(path.join(dirs.secrets, "sessions.json"), JSON.stringify(all));
+    expect(await fleet.sessionsDue("fl")).toBe(true);
+    fleet.requestSessions(db.getLaunch("fl")!);
+    expect((await runOps()).status).toBe("completed");
+    const after = readSessions(dirs.secrets).scanner!;
+    expect(after.grantee).toBe(before.grantee);
+    expect(after.msgTypes).toEqual([CHECKPOINT]);
+    expect(await fleet.sessionsDue("fl")).toBe(false);
     db.close();
   }, 240_000);
 });

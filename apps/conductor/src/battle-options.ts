@@ -1,5 +1,5 @@
 import { chainId, sessionDays, withDefaults, type LaunchSpec } from "@sparkdream/launch-spec";
-import { sessionCeiling } from "./sessions.js";
+import { MSG_TYPES, isNarrowSession, sessionCeiling } from "./sessions.js";
 import type { ConductorDb, LaunchRow } from "./db.js";
 import { mayUseFleet } from "./bridge-target.js";
 import type { RpcProber } from "./services.js";
@@ -206,7 +206,7 @@ export async function battleAccountCheck(
     classCost: fee === null ? null : String(fee * BigInt(missing)),
     tokenDeposit: params?.token_deposit ? String(params.token_deposit) : null,
     sessionMax: session
-      ? { days: Math.floor(Number(sessionCeiling(session).replace(/s$/, "")) / 86_400), spendLimit: String(session.max_spend_limit_amount ?? "0") }
+      ? { days: Math.floor(Number(sessionCeiling(session, isNarrowSession(MSG_TYPES.battle)).replace(/s$/, "")) / 86_400), spendLimit: String(session.max_spend_limit_amount ?? "0") }
       : null,
   };
 }
