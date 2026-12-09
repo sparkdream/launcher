@@ -32,7 +32,7 @@ import {
   type MastodonRestoreParams,
 } from "./mastodon-backup.js";
 import { imageSemver, runWithAssets } from "./chain-assets/index.js";
-import { assertCompiledFoundersMatch } from "./genesis-params.js";
+import { assertCompiledFoundersMatch, assertMemberNames, assertNoSeasonUsername } from "./genesis-params.js";
 import { referenceGenesisPath } from "./vendor.js";
 import { AwaitUser, launchDirs, RerunFrom, type StepCtx, type StepDef } from "./engine.js";
 import { sendMsg } from "@sparkdream/akash-tx";
@@ -4997,6 +4997,8 @@ export function resetChainSteps(opId: number, params: ResetChainParams, spec: La
             fs.readFileSync(referenceGenesisPath(spec.network.type), "utf8"),
           );
           assertCompiledFoundersMatch(spec, reference, imageSemver(spec.images.sparkdreamd) ?? undefined);
+          assertNoSeasonUsername(spec, reference, imageSemver(spec.images.sparkdreamd) ?? undefined);
+          assertMemberNames(spec, reference, imageSemver(spec.images.sparkdreamd) ?? undefined);
           return { checked: true };
         });
       },

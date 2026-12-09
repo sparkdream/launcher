@@ -106,8 +106,8 @@ accounts:
     - name: alice
       generate: true
       amount: "1000000000000"
-      member: true
-      council: { founder: true, handles: [alice] }
+      member: { names: [alice] }
+      council: { founder: true }
     - name: bob
       generate: true
       amount: "1000000000000"
@@ -121,8 +121,9 @@ accounts:
     - name: dave
       generate: true
       amount: "1000000000000"
-      # member cosmetics seed the season profile (otherwise claimed on-chain)
-      member: { trustLevel: provisional, dreamBalance: "5000000000", username: dave, displayName: Dave, achievements: [genesis_founder] }
+      # member cosmetics seed the season profile (otherwise claimed on-chain);
+      # names are x/name names held from genesis, the first one primary
+      member: { trustLevel: provisional, dreamBalance: "5000000000", displayName: Dave, achievements: [genesis_founder], names: [dave] }
   validatorSelfDelegation: "1000000000000"
   # genesis community pool in the bond denom (split across the root councils
   # at chain start); adds to total supply on top of the accounts above

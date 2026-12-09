@@ -241,3 +241,17 @@ stop-node-on-err = true
 # Note, this configuration only applies to SDK built-in app-side mempool
 # implementations.
 max-txs = -1
+
+###############################################################################
+###                              Artifact                                   ###
+###############################################################################
+
+[artifact]
+
+# A file listing the sha256 of inscribed files this node does not serve: a
+# content scanner's takedown-hashes.json, or plain lines of 64 hex characters.
+# The inscription body query answers "withheld" for a listed file. This is
+# this node's own choice and no part of consensus: the chain still holds the
+# file and other nodes may serve it. The file is read again when it changes.
+# Empty serves everything. The node does not start if the file cannot be read.
+inscription-takedown-file = ""

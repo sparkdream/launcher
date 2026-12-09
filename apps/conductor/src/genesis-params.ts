@@ -1,6 +1,6 @@
 import { sha256 } from "@cosmjs/crypto";
 import { toBech32 } from "@cosmjs/encoding";
-import { deriveDreamDenom, type LaunchSpec } from "@sparkdream/launch-spec";
+import { accountNames, deriveDreamDenom, type LaunchSpec } from "@sparkdream/launch-spec";
 
 /**
  * Cosmos SDK decimal string: 18 fractional digits. Pads the number's exact
@@ -189,12 +189,152 @@ export function applyReferenceGenesis(genesis: Json, reference: Json, spec: Laun
  * core), with dream balance and invitation credits defaulting to the
  * reference network's seed for a member of that level (personal history
  * zeroed), plus an x/season profile. Profile cosmetics (username, display
- * name, achievements) are seeded only when the spec spells them out —
+ * name, achievements) are seeded only when the spec spells them out, and the
+ * username only on a chain whose season profile still has one (from v1.1.3 a
+ * member's handle is their x/name primary name, claimed on chain) —
  * otherwise they stay blank to claim on-chain (account names would collide
  * with x/name blocked_names: "treasury", "gov", ...). Runs after
  * applyReferenceGenesis; idempotent because that overlay resets the member
  * lists.
  */
+/**
+ * Whether this chain's x/season profile has a username. The field was
+ * removed in v1.1.3 (the handle is the x/name primary name), and a genesis
+ * that still carries it is refused: `unknown field "username"`. Read from
+ * the reference genesis, which every release seeds with founder profiles.
+ */
+export function hasSeasonUsername(reference: Json): boolean {
+  const profiles = (reference.app_state?.season?.member_profile_map ?? []) as Json[];
+  return profiles.some((p) => Object.prototype.hasOwnProperty.call(p, "username"));
+}
+
+/**
+ * The short name a reference profile goes by: its season username where the
+ * chain has one, else its display name when that reads as one ("Valya" →
+ * "valya", "King of Bitchain" → "king-of-bitchain").
+ */
+export function profileHandle(profile: Json | undefined): string {
+  if (!profile) return "";
+  if (profile.username) return profile.username as string;
+  const lower = String(profile.display_name ?? "").trim().toLowerCase().replace(/\s+/g, "-");
+  return /^[a-z][a-z0-9-]{0,31}$/.test(lower) ? lower : "";
+}
+
+/**
+ * Refuse a spec that seeds a season username on a chain that has none. The
+ * genesis would build without it, and the member would start with no handle
+ * while the spec says otherwise. Checked wherever a genesis is about to be
+ * built (a launch, a chain reset), never on a running fleet: one launched
+ * before v1.1.3 and upgraded in place keeps the field in its stored spec.
+ */
+export function assertNoSeasonUsername(
+  spec: LaunchSpec,
+  reference: Json,
+  versionLabel?: string,
+): void {
+  if (spec.join || hasSeasonUsername(reference)) return;
+  const named = spec.accounts.initial
+    .map((acct, i) => ({ acct, i }))
+    .filter(({ acct }) => typeof acct.member === "object" && Boolean(acct.member.username));
+  if (named.length === 0) return;
+  const chain = versionLabel ? `chain ${versionLabel}` : "this chain version";
+  throw new Error(
+    `member.username is set on ${named.map(({ acct, i }) => `accounts.initial[${i}] (${acct.name})`).join(", ")}, ` +
+      `but ${chain} has no season username: a member's handle is their x/name primary name. ` +
+      "Fix: use member.names instead (x/name names, the first one primary), or leave it out and register a name on chain after launch.",
+  );
+}
+
+type NamedAccount = { acct: LaunchSpec["accounts"]["initial"][number]; i: number; names: string[] };
+
+/** Every account the spec gives x/name names, council or not. */
+function namedAccounts(spec: LaunchSpec): NamedAccount[] {
+  return spec.accounts.initial
+    .map((acct, i) => ({ acct, i, names: accountNames(acct) }))
+    .filter((m) => m.names.length > 0);
+}
+
+/**
+ * Check every account's names against the x/name params this chain starts
+ * with. Genesis import writes a member's name records as they come: the
+ * length limits, the blocked list and the per-address cap are only applied
+ * to a registration, so a name seeded past them would exist on a chain that
+ * refuses it to everyone else. A council account's names go through the
+ * chain's own claim, which does apply the rules but only logs a warning when
+ * one fails, after launch. Checked wherever a genesis is about to be built.
+ */
+export function assertMemberNames(spec: LaunchSpec, reference: Json, versionLabel?: string): void {
+  const named = namedAccounts(spec);
+  if (spec.join || named.length === 0) return;
+  const params = (reference.app_state?.name?.params ?? {}) as Json;
+  const min = Number(params.min_name_length ?? 0);
+  const max = Number(params.max_name_length ?? 0);
+  const perAddress = Number(params.max_names_per_address ?? 0);
+  const blocked = new Set(
+    ((params.blocked_names ?? []) as string[]).map((b) => String(b).trim().toLowerCase()),
+  );
+  const problems: string[] = [];
+  for (const { acct, i, names } of named) {
+    const where = `accounts.initial[${i}] (${acct.name})`;
+    if (perAddress > 0 && names.length > perAddress) {
+      problems.push(`${where} has ${names.length} names, the chain allows ${perAddress} per address`);
+    }
+    for (const name of names) {
+      if (min > 0 && name.length < min) problems.push(`${where}: "${name}" is shorter than ${min} characters`);
+      if (max > 0 && name.length > max) problems.push(`${where}: "${name}" is longer than ${max} characters`);
+      if (blocked.has(name)) problems.push(`${where}: "${name}" is on the chain's blocked-names list`);
+    }
+  }
+  if (problems.length > 0) {
+    const from = versionLabel ? `the ${versionLabel} reference genesis` : "the reference genesis";
+    throw new Error(`account names break the x/name rules in ${from}: ${problems.join("; ")}`);
+  }
+}
+
+/**
+ * Register the names of members who hold no council seat in x/name: a record
+ * per name, and an owner record whose primary name is the member's first. (A
+ * council account's names go to founding_members, applyFoundingMembers.) last_active_time is the genesis
+ * time, as a registration would set it: a zero there reads as an owner
+ * silent since 1970, whose names anyone may scavenge. Runs after
+ * applyReferenceGenesis; idempotent (a re-run replaces what it wrote).
+ */
+export function applyMemberNames(
+  genesis: Json,
+  spec: LaunchSpec,
+  accounts: Record<string, string>,
+): Json {
+  const named = namedAccounts(spec).filter(({ acct }) => !acct.council);
+  if (named.length === 0) return genesis;
+  const app = genesis.app_state as Json;
+  if (!app.name) throw new Error("genesis has no name module state");
+  const genesisTime = Math.floor(Date.parse(String(genesis.genesis_time)) / 1000);
+  if (!Number.isFinite(genesisTime) || genesisTime <= 0) {
+    throw new Error(`genesis has no usable genesis_time (${genesis.genesis_time}) to date member names with`);
+  }
+  const owners = new Map<string, string[]>();
+  for (const { acct, names } of named) {
+    const address = acct.address ?? accounts[`acct-${acct.name}`];
+    if (!address) throw new Error(`no address for member account ${acct.name}`);
+    owners.set(address, names);
+  }
+  const seeded = new Set([...owners.values()].flat());
+  app.name.name_records = ((app.name.name_records ?? []) as Json[]).filter((r) => !seeded.has(r.name));
+  app.name.owner_infos = ((app.name.owner_infos ?? []) as Json[]).filter((o) => !owners.has(o.address));
+  for (const [address, names] of owners) {
+    for (const name of names) {
+      app.name.name_records.push({ name, owner: address, data: "", target: "", target_accepted: false });
+    }
+    app.name.owner_infos.push({
+      address,
+      primary_name: names[0],
+      last_active_time: String(genesisTime),
+      scavengeable: false,
+    });
+  }
+  return genesis;
+}
+
 export function applyGenesisMembers(
   genesis: Json,
   reference: Json,
@@ -212,6 +352,7 @@ export function applyGenesisMembers(
   }
 
   const app = genesis.app_state as Json;
+  const seasonUsername = hasSeasonUsername(reference);
   for (const acct of members) {
     const address = acct.address ?? accounts[`acct-${acct.name}`];
     if (!address) throw new Error(`no address for member account ${acct.name}`);
@@ -257,7 +398,7 @@ export function applyGenesisMembers(
     });
     app.season.member_profile_map.push({
       address,
-      username: opts.username ?? "",
+      ...(seasonUsername ? { username: opts.username ?? "" } : {}),
       display_name: opts.displayName ?? "",
       display_title: "",
       achievements: opts.achievements ?? [],
@@ -424,7 +565,7 @@ export function assertCompiledFoundersMatch(
 
   const app = (reference.app_state ?? {}) as Json;
   const usernames = new Map<string, string>(
-    ((app.season?.member_profile_map ?? []) as Json[]).map((p) => [p.address, p.username ?? ""]),
+    ((app.season?.member_profile_map ?? []) as Json[]).map((p) => [p.address, profileHandle(p)]),
   );
   const founders = ((app.rep?.member_map ?? []) as Json[])
     .map((m) => m.address as string)
@@ -504,7 +645,7 @@ export function applyFoundingMembers(
     return {
       address,
       display_name: opts.displayName ?? acct.name.charAt(0).toUpperCase() + acct.name.slice(1),
-      handles: opts.handles ?? [],
+      handles: accountNames(acct),
       founder: opts.founder ?? false,
     };
   });

@@ -11,6 +11,18 @@ export function chainId(spec: LaunchSpec): string {
 }
 
 /**
+ * The x/name names an account starts with, the primary one first. One field
+ * for every account, member.names; council.handles is the older spelling for
+ * a council account and still read (validateSpec refuses an account that
+ * sets both).
+ */
+export function accountNames(acct: LaunchSpec["accounts"]["initial"][number]): string[] {
+  const names = typeof acct.member === "object" ? acct.member.names : undefined;
+  if (names?.length) return names;
+  return (typeof acct.council === "object" ? acct.council.handles : undefined) ?? [];
+}
+
+/**
  * The chain's second token. The identity module accepts any bond-denom-shaped
  * value (`u<2-5 letters>.<suffix>`); "udream." + the bond denom's suffix is
  * the conventional default when token.dreamDenom doesn't pick a name. Returns

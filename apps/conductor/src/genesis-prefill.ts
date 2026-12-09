@@ -1,5 +1,6 @@
 import { fromBech32, toBech32 } from "@cosmjs/encoding";
 import type { LaunchSpecInput } from "@sparkdream/launch-spec";
+import { profileHandle } from "./genesis-params.js";
 
 /**
  * "Prefill spec from genesis": reverse-map a genesis document (typically a
@@ -113,6 +114,18 @@ export function prefillSpecFromGenesis(input: Json): PrefillResult {
     ((app.commons?.founding_members ?? []) as Json[]).map((c) => [c.address, c]),
   );
 
+  // x/name names a genesis already holds, per owner, the primary one first
+  const primaries = new Map<string, string>(
+    ((app.name?.owner_infos ?? []) as Json[]).map((o) => [o.address, o.primary_name ?? ""]),
+  );
+  const ownedNames = new Map<string, string[]>();
+  for (const record of (app.name?.name_records ?? []) as Json[]) {
+    const list = ownedNames.get(record.owner) ?? [];
+    if (record.name === primaries.get(record.owner)) list.unshift(record.name);
+    else list.push(record.name);
+    ownedNames.set(record.owner, list);
+  }
+
   const usedNames = new Set<string>();
   const initial: Json[] = [];
   ((app.bank?.balances ?? []) as Json[]).forEach((b, i) => {
@@ -125,8 +138,11 @@ export function prefillSpecFromGenesis(input: Json): PrefillResult {
     const member = members.get(b.address);
     const profile = profiles.get(b.address);
     const council = councils.get(b.address);
+    const names: string[] = council
+      ? (Array.isArray(council.handles) ? council.handles : [])
+      : (ownedNames.get(b.address) ?? []);
     const entry: Json = {
-      name: accountName(profile?.username || undefined, i, usedNames),
+      name: accountName(profileHandle(profile) || undefined, i, usedNames),
       address: b.address,
       amount,
     };
@@ -140,15 +156,17 @@ export function prefillSpecFromGenesis(input: Json): PrefillResult {
         ...(profile?.username ? { username: profile.username } : {}),
         ...(profile?.display_name ? { displayName: profile.display_name } : {}),
         ...(profile?.achievements?.length ? { achievements: profile.achievements } : {}),
+        // a council account's names are claimed by the bootstrap from its
+        // founding_members entry; any other member's are x/name records
+        ...(names.length ? { names } : {}),
       };
     }
     if (council) {
       entry.council = {
         ...(council.founder ? { founder: true } : {}),
         ...(council.display_name ? { displayName: council.display_name } : {}),
-        ...(Array.isArray(council.handles) && council.handles.length
-          ? { handles: council.handles }
-          : {}),
+        // a council account that is not a member has no member.names
+        ...(!member && names.length ? { handles: names } : {}),
       };
     }
     initial.push(entry);

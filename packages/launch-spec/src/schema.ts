@@ -27,8 +27,23 @@ const memberOptions = z.object({
   /**
    * x/season profile username seeded at genesis. Defaults to empty
    * (claimed on-chain later). Season rules: 3-20 chars, lowercase.
+   * Refused when a genesis is built for chain v1.1.3 or later, where the
+   * profile has no username: a member's handle is their x/name primary
+   * name, registered on chain.
    */
   username: z.string().regex(/^[a-z0-9_]{3,20}$/).optional(),
+  /**
+   * x/name names this account holds from genesis, without the registration
+   * fee; the first is the primary name (the handle). Defaults to none: names
+   * can be registered on chain later. Checked against the chain's own rules
+   * when the genesis is built (length, blocked names, names per address).
+   * For a council account the chain's governance bootstrap claims them; for
+   * any other member the launcher writes the x/name records, which needs a
+   * spec that names its own council accounts: the handles an image compiles
+   * in for its founders are claimed after genesis and a clash would silently
+   * cost a founder theirs.
+   */
+  names: z.array(z.string().regex(/^[a-z0-9_]([a-z0-9_-]{0,62}[a-z0-9_])?$/)).min(1).optional(),
   /** x/season profile display name. Defaults to empty. */
   displayName: z.string().min(1).max(50).optional(),
   /**
@@ -48,11 +63,8 @@ const councilOptions = z.object({
   /** Seeded as the x/name display name. Defaults to the capitalized account name. */
   displayName: z.string().min(1).max(64).optional(),
   /**
-   * x/name handles claimed for this account at genesis (first becomes
-   * primary), so a squatter cannot snipe a founder's identity in the open
-   * registration window. Defaults to none — handles can be claimed on-chain
-   * later. Names on the chain's blocked list ("gov", "treasury", ...) fail
-   * the claim with only a chain-log warning, so avoid reserved-sounding ones.
+   * Older spelling of member.names for a council account, still read. Set
+   * one or the other. A council account that is not a member has only this.
    */
   handles: z.array(z.string().regex(/^[a-z0-9_]([a-z0-9_-]{1,28}[a-z0-9_])?$/)).optional(),
 });

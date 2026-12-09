@@ -2,7 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
-import { applyReferenceGenesis, assertCompiledFoundersMatch, assertNoReferenceAccounts } from "../src/genesis-params.js";
+import { applyReferenceGenesis, assertCompiledFoundersMatch, applyFoundingMembers, applyMemberNames, assertMemberNames, assertNoReferenceAccounts, assertNoSeasonUsername, profileHandle } from "../src/genesis-params.js";
 
 /**
  * The guard that keeps the reference network's own accounts out of a launched
@@ -107,8 +107,8 @@ describe("applyReferenceGenesis / reference blog content", () => {
 describe("assertCompiledFoundersMatch", () => {
   const reference = load("testnet");
   const profiles = new Map<string, string>(
-    (reference.app_state.season.member_profile_map as { address: string; username: string }[]).map(
-      (p) => [p.address, p.username],
+    (reference.app_state.season.member_profile_map as { address: string }[]).map(
+      (p) => [p.address, profileHandle(p)],
     ),
   );
   const founders = (reference.app_state.rep.member_map as { address: string }[]).map((m, i) => ({
@@ -165,5 +165,128 @@ describe("assertCompiledFoundersMatch", () => {
     expect(() =>
       assertCompiledFoundersMatch(specOf(stale, { join: { chainId: "sparkdream-test-1" } }), reference),
     ).not.toThrow();
+  });
+});
+
+/**
+ * From v1.1.3 the season profile has no username. A spec that still seeds one
+ * is refused where a genesis is built, so nobody learns after launch that the
+ * member has no handle.
+ */
+describe("assertNoSeasonUsername", () => {
+  const reference = load("testnet");
+  const withUsernames = {
+    app_state: { season: { member_profile_map: [{ address: "a", username: "zenith", display_name: "Zenith" }] } },
+  };
+  const specOf = (member: object, extra: object = {}) =>
+    ({
+      accounts: {
+        initial: [
+          { name: "phoenix", generate: true, amount: "1", member: true },
+          { name: "aurora", generate: true, amount: "1", member },
+        ],
+      },
+      ...extra,
+    }) as never;
+
+  it("refuses a seeded username on a chain without one, naming the account", () => {
+    expect(() => assertNoSeasonUsername(specOf({ username: "aurora" }), reference, "v1.1.4")).toThrow(
+      /accounts\.initial\[1\] \(aurora\), but chain v1\.1\.4 has no season username/,
+    );
+  });
+
+  it("accepts members without a username", () => {
+    expect(() => assertNoSeasonUsername(specOf({ displayName: "Aurora" }), reference)).not.toThrow();
+  });
+
+  it("accepts a username on a chain whose profile still has one", () => {
+    expect(() => assertNoSeasonUsername(specOf({ username: "aurora" }), withUsernames)).not.toThrow();
+  });
+
+  it("does not apply in join mode", () => {
+    expect(() =>
+      assertNoSeasonUsername(specOf({ username: "aurora" }, { join: { chainId: "sparkdream-test-1" } }), reference),
+    ).not.toThrow();
+  });
+});
+
+/**
+ * Genesis import writes x/name records as they come, so member.names has to
+ * pass the rules a registration would, read from the chain's own params.
+ */
+describe("member names", () => {
+  const reference = load("testnet");
+  const params = reference.app_state.name.params;
+  const specOf = (names: string[], extra: object = {}) =>
+    ({
+      accounts: {
+        initial: [
+          { name: "phoenix", generate: true, amount: "1", member: true, council: { founder: true } },
+          { name: "aurora", generate: true, amount: "1", member: { names } },
+        ],
+      },
+      ...extra,
+    }) as never;
+
+  it("accepts names inside the chain's limits", () => {
+    expect(() => assertMemberNames(specOf(["aurora", "zenith"]), reference)).not.toThrow();
+  });
+
+  it("refuses a name that is too short, too long or blocked, and too many for one address", () => {
+    const short = "a".repeat(Number(params.min_name_length) - 1);
+    const long = "a".repeat(Number(params.max_name_length) + 1);
+    const blocked = String(params.blocked_names[0]).toLowerCase();
+    expect(() => assertMemberNames(specOf([short]), reference, "v1.1.4")).toThrow(
+      /the v1\.1\.4 reference genesis: accounts\.initial\[1\] \(aurora\): .* is shorter than/,
+    );
+    expect(() => assertMemberNames(specOf([long]), reference)).toThrow(/is longer than/);
+    expect(() => assertMemberNames(specOf([blocked]), reference)).toThrow(/blocked-names list/);
+    const many = Array.from({ length: Number(params.max_names_per_address) + 1 }, (_, n) => `zenith${n}`);
+    expect(() => assertMemberNames(specOf(many), reference)).toThrow(/the chain allows \d+ per address/);
+  });
+
+  it("checks a council account's names too, under either spelling", () => {
+    const blocked = String(params.blocked_names[0]).toLowerCase();
+    const council = (extra: object) =>
+      ({ accounts: { initial: [{ name: "phoenix", generate: true, amount: "1", ...extra }] } }) as never;
+    expect(() =>
+      assertMemberNames(council({ member: { names: [blocked] }, council: { founder: true } }), reference),
+    ).toThrow(/accounts\.initial\[0\] \(phoenix\): .* blocked-names list/);
+    expect(() =>
+      assertMemberNames(council({ member: true, council: { founder: true, handles: [blocked] } }), reference),
+    ).toThrow(/blocked-names list/);
+  });
+
+  it("leaves a council account's names to the governance bootstrap", () => {
+    const genesis = {
+      genesis_time: "2026-12-09T15:00:00Z",
+      app_state: { name: { name_records: [], owner_infos: [] }, commons: { founding_members: [] } },
+    };
+    const spec = {
+      accounts: {
+        initial: [{ name: "phoenix", generate: true, amount: "1", member: { names: ["phoenix", "zenith"] }, council: { founder: true } }],
+      },
+    } as never;
+    const accounts = { "acct-phoenix": "sprkdrm1phoenix" };
+    applyMemberNames(genesis, spec, accounts);
+    applyFoundingMembers(genesis, spec, accounts);
+    expect(genesis.app_state.name.name_records).toEqual([]);
+    expect(genesis.app_state.commons.founding_members).toEqual([
+      { address: "sprkdrm1phoenix", display_name: "Phoenix", handles: ["phoenix", "zenith"], founder: true },
+    ]);
+  });
+
+  it("writes the records once, however often it runs", () => {
+    const genesis = {
+      genesis_time: "2026-12-09T15:00:00Z",
+      app_state: { name: { name_records: [], owner_infos: [] } },
+    };
+    const accounts = { "acct-aurora": "sprkdrm1aurora" };
+    applyMemberNames(genesis, specOf(["aurora", "zenith"]), accounts);
+    applyMemberNames(genesis, specOf(["aurora", "zenith"]), accounts);
+    expect(genesis.app_state.name.name_records.map((r: { name: string }) => r.name)).toEqual(["aurora", "zenith"]);
+    expect(genesis.app_state.name.owner_infos).toEqual([
+      { address: "sprkdrm1aurora", primary_name: "aurora", last_active_time: "1796828400", scavengeable: false },
+    ]);
   });
 });

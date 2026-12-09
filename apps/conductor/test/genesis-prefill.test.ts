@@ -42,7 +42,7 @@ describe("prefillSpecFromGenesis", () => {
     expect(s.accounts.communityPool).toBe("95000000000000");
     expect(s.accounts.validatorSelfDelegation).toBe("400000000000");
 
-    const valya = s.accounts.initial.find((a: any) => a.member?.username === "valya");
+    const valya = s.accounts.initial.find((a: any) => a.name === "valya");
     expect(valya).toMatchObject({
       name: "valya",
       address: "sprkdrm19wsctgkpk93wkquu7t8g07gnvwzwdupshys9mu",
@@ -54,7 +54,7 @@ describe("prefillSpecFromGenesis", () => {
         achievements: ["first_spark", "genesis_founder"],
       },
     });
-    // members without a seeded username fall back to positional names
+    // members whose profile gives no short name fall back to positional names
     expect(
       s.accounts.initial.filter((a: any) => /^account\d+$/.test(a.name)),
     ).toHaveLength(2);

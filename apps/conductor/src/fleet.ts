@@ -271,7 +271,7 @@ import { NODE_HOME, restartNode, rpcUrl, stalled } from "./node-ops.js";
 import { meshSocketFromSdl, sweepMeshStrays } from "./mesh-strays.js";
 import { sparkdreamd } from "./exec.js";
 import { imageSemver, resolveChainAssets, runWithAssets } from "./chain-assets/index.js";
-import { assertCompiledFoundersMatch } from "./genesis-params.js";
+import { assertCompiledFoundersMatch, assertMemberNames, assertNoSeasonUsername } from "./genesis-params.js";
 import { referenceGenesisPath } from "./vendor.js";
 import { valoperAddress } from "./gentx.js";
 import { PRICING_DENOM } from "./render-sdl.js";
@@ -5834,6 +5834,8 @@ export class FleetService {
           fs.readFileSync(referenceGenesisPath(proposed.network.type), "utf8"),
         );
         assertCompiledFoundersMatch(proposed, reference, imageSemver(proposed.images.sparkdreamd) ?? undefined);
+        assertNoSeasonUsername(proposed, reference, imageSemver(proposed.images.sparkdreamd) ?? undefined);
+        assertMemberNames(proposed, reference, imageSemver(proposed.images.sparkdreamd) ?? undefined);
       });
     }
     const violations = frozenResetViolations(current, proposed);

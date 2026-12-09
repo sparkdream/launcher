@@ -35,6 +35,7 @@ export {
 export { testnetSpec, testnetSpecInput, joinSpec, joinSpecInput } from "./fixtures.js";
 export {
   chainId,
+  accountNames,
   deriveDreamDenom,
   headscaleDomain,
   validatorMoniker,

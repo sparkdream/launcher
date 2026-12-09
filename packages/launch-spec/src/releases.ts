@@ -20,6 +20,125 @@ export interface ChainRelease {
 
 export const CHAIN_RELEASES: ChainRelease[] = [
   {
+    "version": "v1.1.4",
+    "commit": "c23f67eae39a9942fedb1e62e88feb9f6fe5c60f",
+    "images": [
+      {
+        "image": "sparkdreamnft/sparkdreamd-devnet-ssh:v1.1.4",
+        "digest": "sha256:885913ed5a3adaf5bffa68cb851f4b2903b07635662be7544234a3654acfb294"
+      },
+      {
+        "image": "sparkdreamnft/sparkdreamd-mainnet-ssh:v1.1.4"
+      },
+      {
+        "image": "sparkdreamnft/sparkdreamd-testnet-ssh:v1.1.4",
+        "digest": "sha256:20cfdd797df58f099e3d76e8a7926aef6503821bff83cce891adff3071ddc636"
+      }
+    ]
+  },
+  {
+    "version": "v1.1.3",
+    "commit": "d0c02a425450f5d58344e811f805182968e26680",
+    "images": [
+      {
+        "image": "sparkdreamnft/sparkdreamd-devnet-ssh:v1.1.3",
+        "digest": "sha256:df20d156f8fce53338b42d326b1025601aaaaba80503c0db2d218d6d795ef824"
+      },
+      {
+        "image": "sparkdreamnft/sparkdreamd-mainnet-ssh:v1.1.3"
+      },
+      {
+        "image": "sparkdreamnft/sparkdreamd-testnet-ssh:v1.1.3",
+        "digest": "sha256:90ed87136da75244aa4b3282140eeba67cc5f7ad1385d8e677975433de8401cf"
+      }
+    ]
+  },
+  {
+    "version": "v1.1.2",
+    "commit": "b672c47222ce6a57e72cc3b563d877454a776281",
+    "images": [
+      {
+        "image": "sparkdreamnft/sparkdreamd-devnet-ssh:v1.1.2",
+        "digest": "sha256:4e41134f322e4d040aa55072984b02d5ee320ff3a0565d9fd7d2949a1a5ff869"
+      },
+      {
+        "image": "sparkdreamnft/sparkdreamd-mainnet-ssh:v1.1.2"
+      },
+      {
+        "image": "sparkdreamnft/sparkdreamd-testnet-ssh:v1.1.2",
+        "digest": "sha256:e3bf11ae449540f490c3197457024a03518a67ba60f7f227414ee251c6101f83"
+      }
+    ]
+  },
+  {
+    "version": "v1.1.1",
+    "commit": "e3f384a28876d4470d4c50ae5f06532d0a7f1735",
+    "images": [
+      {
+        "image": "sparkdreamnft/sparkdreamd-devnet-ssh:v1.1.1",
+        "digest": "sha256:2ad0f88bbe2b62d425de737c5d89caecbc011e59de230a4e4704aeffc89404a1"
+      },
+      {
+        "image": "sparkdreamnft/sparkdreamd-mainnet-ssh:v1.1.1"
+      },
+      {
+        "image": "sparkdreamnft/sparkdreamd-testnet-ssh:v1.1.1",
+        "digest": "sha256:a74ffa1906523bca88807fb226ba4997ea3e5338e6fb5990f46c32392cc4430d"
+      }
+    ]
+  },
+  {
+    "version": "v1.1.0",
+    "commit": "578032040030e6f0cb9701bcb333c8c38188e090",
+    "images": [
+      {
+        "image": "sparkdreamnft/sparkdreamd-devnet-ssh:v1.1.0",
+        "digest": "sha256:c8d35f63afedf82c29ef8d34323716d580a0f9fbbda56ac233cbc35e68279612"
+      },
+      {
+        "image": "sparkdreamnft/sparkdreamd-mainnet-ssh:v1.1.0"
+      },
+      {
+        "image": "sparkdreamnft/sparkdreamd-testnet-ssh:v1.1.0",
+        "digest": "sha256:d16008ddfc0835aa62d4644d0aa52eba05b759da794f99d4a525f93330a56d3b"
+      }
+    ]
+  },
+  {
+    "version": "v1.0.58",
+    "commit": "486fa425e4ed5ab96f6c832b596e648448563c7d",
+    "images": [
+      {
+        "image": "sparkdreamnft/sparkdreamd-devnet-ssh:v1.0.58",
+        "digest": "sha256:929fd3ecbb67b7bc5db7060c7e0d143ddf043d3c27f48c2c20a8f584774c260d"
+      },
+      {
+        "image": "sparkdreamnft/sparkdreamd-mainnet-ssh:v1.0.58"
+      },
+      {
+        "image": "sparkdreamnft/sparkdreamd-testnet-ssh:v1.0.58",
+        "digest": "sha256:487a17233335d153930808def4e9d260a9249cc604dd9834263c9dd7ed5da56c"
+      }
+    ]
+  },
+  {
+    "version": "v1.0.57",
+    "commit": "7a99041df01b83fb4e00a7d502471e26ee6a3954",
+    "images": [
+      {
+        "image": "sparkdreamnft/sparkdreamd-devnet-ssh:v1.0.57",
+        "digest": "sha256:56f8c8cd71c5ae903b0f34a69ae58a4e18e12b55f32807e3be8500507b5f7b1b"
+      },
+      {
+        "image": "sparkdreamnft/sparkdreamd-mainnet-ssh:v1.0.57"
+      },
+      {
+        "image": "sparkdreamnft/sparkdreamd-testnet-ssh:v1.0.57",
+        "digest": "sha256:0ba4050f47bcbb7bb986135250a1ab455c406307df699f8fa48ec77ec486d75a"
+      }
+    ]
+  },
+  {
     "version": "v1.0.56",
     "commit": "4a36e07e39a62a2d160d5ab5593e39223c6fd066",
     "images": [

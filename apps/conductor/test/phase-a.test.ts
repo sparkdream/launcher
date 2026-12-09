@@ -61,8 +61,8 @@ describe("Phase A golden run — 2 validators × 2 sentries", () => {
             name: "founder",
             generate: true,
             amount: "1000000000000",
-            member: true,
-            council: { founder: true, displayName: "The Founder", handles: ["founder", "fndr"] },
+            member: { names: ["phoenix", "fndr"] },
+            council: { founder: true, displayName: "The Founder" },
           },
           {
             name: "helper",
@@ -75,7 +75,7 @@ describe("Phase A golden run — 2 validators × 2 sentries", () => {
             name: "whale",
             generate: true,
             amount: "1000000000000",
-            member: { trustLevel: "trusted", dreamBalance: "9000000000" },
+            member: { trustLevel: "trusted", dreamBalance: "9000000000", names: ["zenith", "aurora"] },
           },
         ],
         validatorSelfDelegation: "1000000000000",
@@ -158,7 +158,23 @@ describe("Phase A golden run — 2 validators × 2 sentries", () => {
     expect(genesis.app_state.season.member_profile_map[0].address).toBe(
       keys.accounts["acct-founder"],
     );
-    expect(genesis.app_state.season.member_profile_map[0].username).toBe("");
+    // from v1.1.3 the season profile has no username (the handle is the x/name primary name)
+    expect(genesis.app_state.season.member_profile_map[0]).not.toHaveProperty("username");
+    // member.names are x/name records owned by the member, the first one
+    // primary, dated at genesis so the names do not start out scavengeable
+    const whaleAddr = keys.accounts["acct-whale"];
+    expect(genesis.app_state.name.name_records).toEqual([
+      { name: "zenith", owner: whaleAddr, data: "", target: "", target_accepted: false },
+      { name: "aurora", owner: whaleAddr, data: "", target: "", target_accepted: false },
+    ]);
+    expect(genesis.app_state.name.owner_infos).toEqual([
+      {
+        address: whaleAddr,
+        primary_name: "zenith",
+        last_active_time: String(Math.floor(Date.parse(genesis.genesis_time) / 1000)),
+        scavengeable: false,
+      },
+    ]);
 
     // council accounts land in x/commons founding_members so the chain
     // bootstraps governance around them instead of its compiled-in founders
@@ -166,7 +182,7 @@ describe("Phase A golden run — 2 validators × 2 sentries", () => {
       {
         address: keys.accounts["acct-founder"],
         display_name: "The Founder",
-        handles: ["founder", "fndr"],
+        handles: ["phoenix", "fndr"],
         founder: true,
       },
       {

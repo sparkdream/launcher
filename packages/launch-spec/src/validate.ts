@@ -9,6 +9,7 @@ import {
   mastodonLoginDomain,
   mastodonStreamingDomain,
   SERVICES_FLEET_COMPONENTS,
+  accountNames,
 } from "./derive.js";
 import { COMPONENT_KEYS, COMPONENT_KINDS, componentDomain } from "./components.js";
 import { profiles } from "./profiles.js";
@@ -397,21 +398,6 @@ export function validateSpec(spec: LaunchSpec): ValidationResult {
         `${councilAccounts.length} council account(s): the Commons Council starts below its minimum membership of 3`,
       );
     }
-    const seenHandles = new Map<string, number>();
-    for (const { acct, i } of councilAccounts) {
-      if (typeof acct.council !== "object" || !acct.council.handles) continue;
-      for (const handle of acct.council.handles) {
-        const prev = seenHandles.get(handle);
-        if (prev !== undefined) {
-          err(
-            `accounts.initial[${i}].council.handles`,
-            `handle "${handle}" is already claimed by accounts.initial[${prev}]`,
-          );
-        } else {
-          seenHandles.set(handle, i);
-        }
-      }
-    }
   } else if (!join) {
     // Without council accounts the bootstrap falls back to the image's
     // compiled-in founder addresses. Generated accounts can never match
@@ -615,6 +601,61 @@ export function validateSpec(spec: LaunchSpec): ValidationResult {
     .filter((u): u is string => Boolean(u));
   if (new Set(usernames).size !== usernames.length) {
     err("accounts.initial", "duplicate member usernames");
+  }
+  // Seeded x/name names: member.names on any account (council.handles is the
+  // older spelling for a council account). A council account's names are
+  // claimed by the chain's governance bootstrap, any other member's are
+  // written as x/name records, and genesis import applies none of the rules a
+  // registration does: they are enforced here and, for the limits the chain's
+  // params set, where the genesis is built.
+  {
+    const hasCouncil = spec.accounts.initial.some((a) => a.council);
+    const taken = new Map<string, string>();
+    let plainMemberNamed = false;
+    spec.accounts.initial.forEach((acct, i) => {
+      const memberNames = typeof acct.member === "object" ? (acct.member.names ?? []) : [];
+      const handles = typeof acct.council === "object" ? (acct.council.handles ?? []) : [];
+      if (memberNames.length > 0 && handles.length > 0) {
+        err(
+          `accounts.initial[${i}].council.handles`,
+          "set this account's names once: member.names (council.handles is the older spelling of the same list)",
+        );
+        return;
+      }
+      const path = `accounts.initial[${i}].${memberNames.length > 0 ? "member.names" : "council.handles"}`;
+      if (memberNames.length > 0 && !acct.council) plainMemberNamed = true;
+      for (const name of accountNames(acct)) {
+        const prev = taken.get(name);
+        if (prev !== undefined) err(path, `name "${name}" is already claimed by ${prev}`);
+        else taken.set(name, path);
+      }
+    });
+    // (join mode already refuses genesis accounts altogether)
+    if (plainMemberNamed && !join && !hasCouncil) {
+      err(
+        "accounts.initial",
+        "member.names needs a spec that names its own council accounts: without them the image's " +
+          "compiled-in founders apply, their handles are claimed after genesis, and a seeded name " +
+          "equal to one would silently take it from the founder",
+      );
+    }
+  }
+
+  // From v1.1.3 the season profile has no username. A warning here, for the
+  // editor: the refusal is made where a genesis is built (a launch, a chain
+  // reset), because a fleet upgraded in place keeps the field in its stored
+  // spec and every operation on it validates that spec.
+  if (
+    !join &&
+    usernames.length > 0 &&
+    /^sparkdreamnft\/sparkdreamd-[a-z]+-ssh:/.test(spec.images.sparkdreamd) &&
+    !imageBefore(spec.images.sparkdreamd, SEASON_USERNAME_REMOVED_VERSION)
+  ) {
+    warn(
+      "accounts.initial",
+      `member.username is refused when a genesis is built for chain ${SEASON_USERNAME_REMOVED_VERSION} or later ` +
+        "(a launch or a chain reset): the season profile has no username, a member's handle is their x/name primary name. Remove it.",
+    );
   }
 
   // Operator custody (§3)
@@ -1119,6 +1160,9 @@ export function imageBefore(image: string, version: string): boolean {
   for (let i = 0; i < 3; i++) if (tag[i] !== floor[i]) return tag[i]! < floor[i]!;
   return false;
 }
+
+/** The first chain release whose x/season profile has no username. */
+export const SEASON_USERNAME_REMOVED_VERSION = "v1.1.3";
 
 /**
  * The first chain release whose images carry wallet sign-in: the sdap image

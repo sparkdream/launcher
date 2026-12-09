@@ -23,6 +23,9 @@ import {
   applyGenesisMembers,
   applyReferenceGenesis,
   assertCompiledFoundersMatch,
+  assertMemberNames,
+  assertNoSeasonUsername,
+  applyMemberNames,
   assertNoReferenceAccounts,
   commissionFlags,
 } from "../genesis-params.js";
@@ -370,8 +373,11 @@ export async function buildGenesisFiles(
   // A relaunch on the image's compiled-in founders must place them where
   // the image expects, or they start without seat, name and handles.
   assertCompiledFoundersMatch(spec, reference, imageSemver(spec.images.sparkdreamd) ?? undefined);
+  assertNoSeasonUsername(spec, reference, imageSemver(spec.images.sparkdreamd) ?? undefined);
+  assertMemberNames(spec, reference, imageSemver(spec.images.sparkdreamd) ?? undefined);
   applyReferenceGenesis(genesis, reference, spec);
   applyGenesisMembers(genesis, reference, spec, keys.accounts);
+  applyMemberNames(genesis, spec, keys.accounts);
   applyFoundingMembers(genesis, spec, keys.accounts);
   applyChainParams(genesis, spec);
   // Nothing address-keyed may survive the overlay unless the spec asked for

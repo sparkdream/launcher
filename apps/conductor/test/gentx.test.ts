@@ -276,7 +276,6 @@ describe("external-operator launch (1×1, browser-style gentx signing)", () => {
             member: {
               trustLevel: "core",
               dreamBalance: "5000000000",
-              username: "valya",
               displayName: "Valya",
               achievements: ["first_spark", "genesis_founder"],
             },
@@ -372,7 +371,7 @@ describe("external-operator launch (1×1, browser-style gentx signing)", () => {
     expect(supply).toBe(balanceSum);
     // season cosmetics seeded from the spec
     const profile = genesis.app_state.season.member_profile_map.find(
-      (p: any) => p.username === "valya",
+      (p: any) => p.display_name === "Valya",
     );
     expect(profile.display_name).toBe("Valya");
     expect(profile.achievements).toEqual(["first_spark", "genesis_founder"]);

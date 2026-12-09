@@ -4,7 +4,7 @@
 // SDLs) is vendored into vendor/sparkdream-deploy. Profile image defaults and
 // validateSpec's minimum-image floor derive from it: binaries older than the
 // vendored genesis regeneration reject its params at InitChain.
-export const VENDORED_CHAIN_VERSION = "v1.0.58";
+export const VENDORED_CHAIN_VERSION = "v1.1.4";
 
 /** Chain repo commit the vendor sync was taken from. */
-export const VENDORED_CHAIN_COMMIT = "486fa425e4ed5ab96f6c832b596e648448563c7d";
+export const VENDORED_CHAIN_COMMIT = "c23f67eae39a9942fedb1e62e88feb9f6fe5c60f";

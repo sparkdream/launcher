@@ -224,6 +224,56 @@ describe("validateSpec", () => {
     expect(validateSpec(dupes).errors.some((e) => e.message.includes("duplicate member usernames"))).toBe(true);
   });
 
+  it("account names: one list per account, no name claimed twice, own council accounts for plain members", () => {
+    const account = (name: string, extra: object) => ({ name, generate: true, amount: "10", ...extra });
+    const check = (initial: object[]) =>
+      validateSpec(testnetSpec({ accounts: { initial, validatorSelfDelegation: "1000000000000" } })).errors.filter(
+        (e) => e.message.includes("member.names") || e.message.includes("already claimed"),
+      );
+    const founder = account("phoenix", { member: { names: ["phoenix"] }, council: { founder: true } });
+
+    // member.names on a council account and on a plain member, and the older council.handles
+    expect(check([founder, account("aurora", { member: { names: ["aurora", "zenith"] } })])).toEqual([]);
+    expect(check([account("phoenix", { member: true, council: { founder: true, handles: ["phoenix"] } })])).toEqual([]);
+
+    expect(
+      check([account("phoenix", { member: { names: ["phoenix"] }, council: { founder: true, handles: ["zenith"] } })])[0]!
+        .message,
+    ).toContain("set this account's names once: member.names");
+    // without council accounts the image's compiled-in founders claim their handles after genesis
+    expect(check([account("aurora", { member: { names: ["aurora"] } })])[0]!.message).toContain(
+      "needs a spec that names its own council accounts",
+    );
+    expect(check([founder, account("aurora", { member: { names: ["phoenix"] } })])[0]!.message).toContain(
+      'name "phoenix" is already claimed by accounts.initial[0].member.names',
+    );
+    expect(
+      check([
+        account("phoenix", { member: true, council: { founder: true, handles: ["zenith"] } }),
+        account("aurora", { member: true, council: { handles: ["zenith"] } }),
+      ])[0]!.message,
+    ).toContain('name "zenith" is already claimed by accounts.initial[0].council.handles');
+  });
+
+  it("warns, without refusing, about a member username on a chain image that has none", () => {
+    const accounts = {
+      initial: [{ name: "aurora", generate: true, amount: "10", member: { username: "aurora" } }],
+      validatorSelfDelegation: "1000000000000",
+    };
+    const mentions = (r: ReturnType<typeof validateSpec>, list: "errors" | "warnings") =>
+      r[list].some((i) => i.message.includes("member.username"));
+    // a fleet upgraded in place keeps the field in its stored spec, and every
+    // operation validates that spec: a warning, never an error
+    const current = validateSpec(testnetSpec({ accounts }));
+    expect(mentions(current, "warnings")).toBe(true);
+    expect(mentions(current, "errors")).toBe(false);
+
+    const noName = validateSpec(
+      testnetSpec({ accounts: { ...accounts, initial: [{ name: "aurora", generate: true, amount: "10", member: true }] } }),
+    );
+    expect(mentions(noName, "warnings")).toBe(false);
+  });
+
   it("pre-existing consensus pubkeys: tmkms-only, one per validator, no duplicates", () => {
     // from the manual testnet's gentx (a real 32-byte ed25519 pubkey)
     const KEY0 = "OElT4VJpHCEW//d/q5FjCQ7i8EZURn49PSeB7MHp8ds=";
