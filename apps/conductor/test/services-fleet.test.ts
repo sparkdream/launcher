@@ -486,6 +486,39 @@ describe("alerts server (ntfy)", () => {
     w.db.close();
   }, 240_000);
 
+  it("does not move a component whose container answers but does not serve its health path", async () => {
+    const work = tmp();
+    const db = new ConductorDb(path.join(work, "state.db"));
+    const services = fakeServices();
+    const signer = new FakeSigner();
+    const s = servicesSpec();
+    db.createLaunch("svc", JSON.stringify(s), "akash1owner");
+    expect((await runWithSigner(db, "svc", s, work, allSteps(s), services, signer)).status).toBe("completed");
+    const fleet = new FleetService(db, services, work);
+    fleet.materialize("svc");
+    services.dns = { async pointCname() { return true; } };
+    const drive = () => {
+      const stored = JSON.parse(db.getLaunch("svc")!.spec_json) as LaunchSpec;
+      return runWithSigner(db, "svc", stored, work, [...buildPreLaunchOpSteps(db, "svc"), ...allSteps(stored), ...buildOpSteps(db, "svc")], services, signer);
+    };
+    fleet.requestAddComponent(db.getLaunch("svc")!, "ntfy", { domain: "ntfy.zenith.example" });
+    expect((await drive()).status).toBe("completed");
+    const before = db.listFleetComponents("svc").find((c) => c.key === "ntfy")!;
+    // the health path is dark everywhere, the domain and the provider's own
+    // hostname answer on /: the container is reached and is what is broken
+    services.rpc.darkUrls.add("/v1/health");
+    await fleet.requestRelaunch(db.getLaunch("svc")!, before);
+    const done = await drive();
+    expect(done.status).toBe("awaiting-user");
+    expect(done.reason).toContain("ntfy is running but not healthy");
+    expect(done.reason).not.toContain("DNS record");
+    const op = db.listFleetOps("svc").find((o) => o.kind === "relaunch")!;
+    expect(JSON.parse(op.params_json).ingressReplacements ?? 0).toBe(0);
+    const after = db.listFleetComponents("svc").find((c) => c.key === "ntfy")!;
+    expect(fleet.providerPrefs("akash1owner").avoid).not.toContain(after.provider);
+    db.close();
+  }, 240_000);
+
   it("a relaunch points the domain at its new lease even while the old provider still answers", async () => {
     const work = tmp();
     const db = new ConductorDb(path.join(work, "state.db"));

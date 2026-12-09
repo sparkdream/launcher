@@ -706,6 +706,8 @@ export interface PlacementVerdict {
   broken: boolean;
   detail: string;
   provider?: string;
+  /** the provider reaches the container, which does not serve its health path */
+  unhealthy?: boolean;
 }
 
 /**
@@ -2533,9 +2535,19 @@ export function relaunchSteps(
         // container it does not serve either means its ingress is broken,
         // and the component moves (closing this deployment, keeping off
         // that provider) instead of waiting for a record that cannot help
-        const verdict = await replaceOffBrokenIngress(ctx, deploy, lease, () =>
-          ingressVerdict(ctx, { ...lease, dseq: deploy.dseq }, dark[0]!.domain, new URL(dark[0]!.healthUrl).pathname),
+        let judged: PlacementVerdict | undefined;
+        const verdict = await replaceOffBrokenIngress(ctx, deploy, lease, async () =>
+          (judged = await ingressVerdict(ctx, { ...lease, dseq: deploy.dseq }, dark[0]!.domain, new URL(dark[0]!.healthUrl).pathname)),
         );
+        if (judged?.unhealthy) {
+          // no record to ask for: the domain reaches a container that is
+          // not serving its health document
+          throw new AwaitUser(
+            p("verify"),
+            `${key} is running but not healthy: ${judged.detail}. Read its log, fix what stops it ` +
+              "(a fixed image, or its settings), then resume",
+          );
+        }
         const records = targets.filter((t) => dark.some((d) => d.domain === t.domain)).map((t) => `${t.domain} → CNAME ${t.target}`);
         throw new AwaitUser(
           p("verify"),

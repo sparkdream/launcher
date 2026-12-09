@@ -954,14 +954,18 @@ async function replaceAtLaunch(
  * from its nginx while the container logged no visitor), and no DNS record
  * can fix it: the placement has to move. Anything less certain (the
  * container not ready, no generated hostname, the lease unreadable) is not
- * blamed on the provider.
+ * blamed on the provider. Nor is a container the ingress does reach: when
+ * that hostname answers on `/` while `healthPath` does not, the component
+ * itself is not serving its health document (`unhealthy`), and moving it
+ * only starts it over somewhere else (2026-12-08: the devnet scanner never
+ * wrote its manifest.json, and two healthy providers were avoided for it).
  */
 export async function ingressVerdict(
   ctx: StepCtx,
   lease: { hostUri: string; dseq: string; gseq: number; oseq: number },
   domain: string,
   healthPath: string,
-): Promise<{ broken: boolean; detail: string; provider?: string }> {
+): Promise<{ broken: boolean; detail: string; provider?: string; unhealthy?: boolean }> {
   const status: any = await ctx.services.provider
     .leaseStatus(loadCert(ctx), lease.hostUri, lease.dseq, lease.gseq, lease.oseq)
     .catch(() => undefined);
@@ -977,6 +981,13 @@ export async function ingressVerdict(
     if (await ctx.services.rpc.httpOk(`http://${generated}${healthPath}`)) {
       return { broken: false, detail: `the provider serves it at ${generated}: the DNS record is what is missing` };
     }
+  }
+  if (healthPath !== "/" && (await ctx.services.rpc.httpOk(`http://${generated}/`))) {
+    return {
+      broken: false,
+      unhealthy: true,
+      detail: `the provider reaches the container (${generated} answers on /), but the container does not serve ${healthPath}: the fault is in the component, not in DNS or the provider`,
+    };
   }
   return {
     broken: true,
