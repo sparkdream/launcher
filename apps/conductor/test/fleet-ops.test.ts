@@ -20,6 +20,7 @@ import {
   withRedeployNonce,
 } from "../src/fleet-ops.js";
 import { allSteps } from "../src/index.js";
+import { loadSdl, sdlArtifacts } from "../src/akash/sdl-groups.js";
 import { extractForwardedPort } from "../src/steps/phase-bcd.js";
 import { cacheEntry, writeMeta } from "../src/chain-assets/cache.js";
 import { launcherVendorDir } from "../src/vendor.js";
@@ -360,6 +361,60 @@ describe("relaunch op", () => {
     expect(w.db.listFleetOps("fl")[0]!.status).toBe("done");
   }, 120_000);
 
+  it("relaunches a node on the fleet's image when its own SDL was left on an older one", async () => {
+    // 2026-12-09 devnet: sentry-1, held back by an abandoned halt upgrade,
+    // was relaunched on v1.1.3 over a backup taken after the upgrade
+    const w = await launched();
+    const before = w.db.listFleetComponents("fl").find((c) => c.key === "sentry-1")!;
+    const sdlPath = path.join(w.work, "launches", "fl", "sdl", "sentry-1.yaml");
+    const fleetImage = (JSON.parse(w.db.getLaunch("fl")!.spec_json) as { images: { sparkdreamd: string } }).images.sparkdreamd;
+    fs.writeFileSync(sdlPath, fs.readFileSync(sdlPath, "utf8").replace(/image: .*/g, "image: sparkdreamnft/sparkdreamd:v0.0.1"));
+    w.db.updateComponentRuntime("fl", "sentry-1", { image: "sparkdreamnft/sparkdreamd:v0.0.1" });
+    await w.fleet.requestRelaunch(w.db.getLaunch("fl")!, before);
+    w.services.api.leaseStates.set(before.dseq, "closed");
+    w.services.ssh.failHosts.add(`${before.ssh_host}:${before.ssh_port}`);
+
+    expect((await driveOps(w)).status).toBe("completed");
+    expect(fs.readFileSync(sdlPath, "utf8")).toContain(`image: ${fleetImage}`);
+    expect(fs.readFileSync(sdlPath, "utf8")).not.toContain("v0.0.1");
+    expect(w.db.listFleetComponents("fl").find((c) => c.key === "sentry-1")!.image).toBe(fleetImage);
+  }, 120_000);
+
+  it("boots a chain's only validator past a sentry whose RPC never comes back", async () => {
+    // 2026-12-09 devnet: val-0 moved in the middle of a plan upgrade while
+    // sentry-1 was still on the old image, crash-looping at the plan height
+    // with no RPC; persist failed on it and never booted the validator
+    const w = await launched(tmkms1x1());
+    const before = w.db.listFleetComponents("fl").find((c) => c.key === "val-0")!;
+    const sentry = w.db.listFleetComponents("fl").find((c) => c.key === "sentry-0")!;
+    await w.fleet.requestRelaunch(w.db.getLaunch("fl")!, before);
+    w.services.api.leaseStates.set(before.dseq, "closed");
+    w.services.ssh.failHosts.add(`${before.ssh_host}:${before.ssh_port}`);
+    const lease = await w.services.provider.leaseStatus({ certPem: "", keyPem: "" }, sentry.host_uri, sentry.dseq);
+    w.services.rpc.deadUrls.add(`:${extractForwardedPort(lease, 26657).port}`);
+
+    const result = await driveOps(w);
+    expect(result.status).toBe("completed");
+    expect(w.db.listFleetOps("fl")[0]!.status).toBe("done");
+  }, 120_000);
+
+  it("still fails on a silent sentry when other validators keep the chain going", async () => {
+    const s = spec2x2();
+    const w = await launched({ ...s, security: { ...s.security, keyMode: "tmkms" } });
+    const before = w.db.listFleetComponents("fl").find((c) => c.key === "val-0")!;
+    await w.fleet.requestRelaunch(w.db.getLaunch("fl")!, before);
+    w.services.api.leaseStates.set(before.dseq, "closed");
+    w.services.ssh.failHosts.add(`${before.ssh_host}:${before.ssh_port}`);
+    for (const c of w.db.listFleetComponents("fl").filter((c) => c.key.startsWith("sentry-"))) {
+      const lease = await w.services.provider.leaseStatus({ certPem: "", keyPem: "" }, c.host_uri, c.dseq);
+      w.services.rpc.deadUrls.add(`:${extractForwardedPort(lease, 26657).port}`);
+    }
+
+    const result = await driveOps(w);
+    expect(result.status).not.toBe("completed");
+    expect(w.db.getStep("fl", result.failedStep ?? "")?.error).toContain("not back at the head");
+  }, 120_000);
+
   it("still waits for a stopped sentry when other validators keep the chain going", async () => {
     const s = spec2x2();
     const w = await launched({ ...s, security: { ...s.security, keyMode: "tmkms" } });
@@ -375,6 +430,125 @@ describe("relaunch op", () => {
     const result = await driveOps(w);
     expect(result.status).not.toBe("completed");
     expect(w.db.getStep("fl", result.failedStep ?? "")?.error).toContain("not back at the head");
+  }, 120_000);
+});
+
+describe("upgrade readiness", () => {
+  // 2026-12-09 devnet: val-0's provider had stopped tracking its deployment.
+  // The plan upgrade halted the chain, the sentry took the new image, the
+  // validator's provider refused its manifest, and the chain stayed down.
+  const row = (w: World, key: string) => w.db.listFleetComponents("fl").find((c) => c.key === key)!;
+  // the chain holds each deployment's version, as it does on a real fleet
+  // (the fakes leave it unset, which the probe reads as "cannot be sure")
+  const launchedOnChain = async (): Promise<World> => {
+    const w = await launched(tmkms1x1());
+    for (const c of w.db.listFleetComponents("fl").filter((c) => /^(val|sentry)-/.test(c.key))) {
+      const a = sdlArtifacts(loadSdl(path.join(w.work, "launches", "fl", "sdl", `${c.key}.yaml`)));
+      w.services.api.deploymentHashes.set(c.dseq, Buffer.from(a.hash).toString("base64"));
+    }
+    return w;
+  };
+
+  it("a fleet whose providers all take manifests is ready, and nothing is changed by asking", async () => {
+    const w = await launchedOnChain();
+    const sigs = w.signer.signed.length;
+    const r = await w.fleet.upgradeReadiness(w.db.getLaunch("fl")!);
+    expect(r.blockers).toEqual([]);
+    expect(r.nodes.map((n) => `${n.key}:${n.manifest}:${n.shell}`)).toEqual(["sentry-0:accepted:ok", "val-0:accepted:ok"].sort());
+    expect(w.signer.signed.length).toBe(sigs);
+    expect(await w.fleet.haltUpgradeGate(w.db.getLaunch("fl")!)).toSatisfy(
+      (g: unknown) => g === null || !("error" in (g as object)),
+    );
+  }, 120_000);
+
+  it("a validator whose provider refuses its manifest blocks a halt-height upgrade and is said before a plan upgrade", async () => {
+    const w = await launchedOnChain();
+    w.services.provider.manifestUnchangedDseqs.add(row(w, "val-0").dseq);
+    const launch = w.db.getLaunch("fl")!;
+    const r = await w.fleet.upgradeReadiness(launch);
+    expect(r.blockers).toHaveLength(1);
+    expect(r.blockers[0]).toContain("val-0");
+    expect(r.nodes.find((n) => n.key === "val-0")!.manifest).toBe("refused");
+
+    // a halt height can be moved: refused outright
+    const halt = (await w.fleet.haltUpgradeGate(launch)) as { error: string };
+    expect(halt.error).toContain("Not starting the halt upgrade");
+    expect(halt.error).toContain("val-0");
+    // a plan halts the chain regardless: said, and left to the operator
+    const plan = (await w.fleet.haltUpgradeGate(launch, "artifact-inscriptions")) as { warnings: string[]; confirmPrompt: string };
+    expect(plan.warnings.some((x) => x.includes("val-0"))).toBe(true);
+    expect(plan.confirmPrompt).toContain("relaunch");
+    // and the fleet view carries it until the node is moved
+    expect(w.fleet.upgradeRisks("fl").some((x) => x.includes("val-0"))).toBe(true);
+  }, 120_000);
+
+  it("the check runs as an operation, a step per node, and leaves its result on the fleet", async () => {
+    const w = await launchedOnChain();
+    w.services.provider.manifestUnchangedDseqs.add(row(w, "val-0").dseq);
+    const launch = w.db.getLaunch("fl")!;
+    const sigs = w.signer.signed.length;
+    expect(w.fleet.lastUpgradeReadiness("fl")).toBeNull();
+    const { opId, nodes } = w.fleet.requestUpgradeReadiness(launch);
+    expect(nodes.slice().sort()).toEqual(["sentry-0", "val-0"]);
+    // an idle fleet only: a second one waits for the first
+    expect(() => w.fleet.requestUpgradeReadiness(launch)).toThrow(/another operation is in progress/);
+    await driveOps(w);
+    // a finding is not a failure: every step completes and the op is done
+    const steps = w.db.listSteps("fl").filter((s) => s.name.startsWith(`op${opId}:`));
+    expect(steps.map((s) => s.name.replace(`op${opId}:`, "")).sort()).toEqual(["backup", "check-sentry-0", "check-val-0", "report"]);
+    expect(steps.every((s) => s.status === "done")).toBe(true);
+    const op = w.db.listFleetOps("fl").find((o) => o.id === opId)!;
+    expect(op.status).toBe("done");
+    expect(op.progress_json).toBeNull();
+    expect(w.signer.signed.length).toBe(sigs);
+
+    const r = w.fleet.lastUpgradeReadiness("fl")!;
+    expect(r.blockers).toHaveLength(1);
+    expect(r.blockers[0]).toContain("val-0");
+    expect(r.nodes.find((n) => n.key === "sentry-0")!.manifest).toBe("accepted");
+    expect(w.fleet.upgradeRisks("fl").some((x) => x.includes("val-0"))).toBe(true);
+
+    // a halt upgrade asked for minutes later reads that result: no second probe
+    let pushes = 0;
+    const realPush = w.services.provider.sendManifest.bind(w.services.provider);
+    w.services.provider.sendManifest = async (...args: Parameters<typeof realPush>) => {
+      pushes++;
+      return realPush(...args);
+    };
+    const halt = (await w.fleet.haltUpgradeGate(launch)) as { error: string };
+    expect(halt.error).toContain("val-0");
+    expect(pushes).toBe(0);
+
+    // a node moved to another deployment since makes the result about another fleet
+    w.db.db.prepare("UPDATE fleet_components SET dseq = '999999' WHERE launch_id = 'fl' AND key = 'val-0'").run();
+    expect(w.fleet.lastUpgradeReadiness("fl")).toBeNull();
+  }, 120_000);
+
+  it("a sentry in that state is a warning, not a blocker", async () => {
+    const w = await launchedOnChain();
+    w.services.provider.manifestUnchangedDseqs.add(row(w, "sentry-0").dseq);
+    const r = await w.fleet.upgradeReadiness(w.db.getLaunch("fl")!);
+    expect(r.blockers).toEqual([]);
+    expect(r.warnings.some((x) => x.includes("sentry-0") && x.includes("stay on the old image"))).toBe(true);
+    const gate = (await w.fleet.haltUpgradeGate(w.db.getLaunch("fl")!)) as { warnings: string[] };
+    expect(gate.warnings.some((x) => x.includes("sentry-0"))).toBe(true);
+  }, 120_000);
+
+  it("the daily probe asks each provider once a day and records what it found", async () => {
+    const w = await launchedOnChain();
+    w.services.provider.manifestUnchangedDseqs.add(row(w, "val-0").dseq);
+    let pushes = 0;
+    const realPush = w.services.provider.sendManifest.bind(w.services.provider);
+    w.services.provider.sendManifest = async (...args: Parameters<typeof realPush>) => {
+      pushes++;
+      return realPush(...args);
+    };
+    await w.fleet.manifestProbeCheck("fl");
+    const first = pushes;
+    expect(first).toBeGreaterThan(0);
+    expect(w.fleet.upgradeRisks("fl").some((x) => x.includes("val-0"))).toBe(true);
+    await w.fleet.manifestProbeCheck("fl");
+    expect(pushes).toBe(first);
   }, 120_000);
 });
 
@@ -581,7 +755,9 @@ describe("node resize op", () => {
     };
     expect((await driveOps(w)).status).toBe("completed");
     expect(progress.length).toBeGreaterThan(2);
-    expect(progress[0]).toMatchObject({ label: "sentry-1: syncing the large deployment" });
+    // the stage step names its own phases first (container, keys, backup)
+    expect(progress.filter((p) => (p as { label: string }).label === "sentry-1: syncing the large deployment").length).toBeGreaterThan(2);
+    expect((progress[0] as { label: string }).label).toContain("waiting for sentry-1's new container");
     expect(w.db.listFleetOps("fl").find((o) => o.id === opId)!.progress_json).toBeNull();
   }, 120_000);
 
@@ -1253,6 +1429,85 @@ describe("rolling upgrade op", () => {
     const row = w.db.listFleetComponents("fl").find((c) => c.key === "sentry-0")!;
     expect(row.image).not.toBe(image);
     expect(row.image).toBe(before);
+  }, 120_000);
+
+  // 2026-12-09 devnet: sentry-1 sat on v1.1.3 over data the v1.1.4 upgrade
+  // had migrated, dying at every boot. Its provider took the v1.1.4 manifest
+  // and went on restarting the v1.1.3 container (a deployment with a
+  // persistent volume keeps a failing one), the launcher read that
+  // container's error as the new image's, and rolled back to v1.1.3.
+  const failingOnOldImage = async (w: Awaited<ReturnType<typeof launched>>, image: string) => {
+    const sentry = w.db.listFleetComponents("fl").find((c) => c.key === "sentry-0")!;
+    const id = `${sentry.ssh_host}:${sentry.ssh_port}`;
+    const lease = await w.services.provider.leaseStatus({ certPem: "", keyPem: "" }, sentry.host_uri, sentry.dseq);
+    const rpcPort = `:${extractForwardedPort(lease, 26657).port}`;
+    const state = { failing: true };
+    const realStatus = w.services.rpc.status.bind(w.services.rpc);
+    w.services.rpc.status = async (url: string) => {
+      if (state.failing && url.includes(rpcPort)) throw new TypeError("fetch failed");
+      return realStatus(url);
+    };
+    w.services.provider.leaseLogs = async (_c, _h, dseq) =>
+      state.failing && dseq === sentry.dseq
+        ? "Error: error during handshake: error on replay: wrong app version 0, upgrade handler is " +
+          "missing for artifact-inscriptions upgrade plan\n"
+        : "";
+    // a node that dies at boot answers nothing in its container either
+    const realShell = w.services.provider.shellExec.bind(w.services.provider);
+    w.services.provider.shellExec = async (...args: Parameters<typeof realShell>) => {
+      if (state.failing && args[2] === sentry.dseq) throw new Error("lease shell: no active replicas for service");
+      return realShell(...args);
+    };
+    w.services.provider.keepsFailingContainers = true;
+    const realPush = w.services.provider.sendManifest.bind(w.services.provider);
+    w.services.provider.sendManifest = async (...args: Parameters<typeof realPush>) => {
+      // the provider replaces the container only when the current one is up
+      const up = w.services.ssh.heldContainers.has(id);
+      await realPush(...args);
+      if (args[2] === sentry.dseq && up && args[3]?.includes(image)) state.failing = false;
+    };
+    return { sentry, id, state };
+  };
+
+  it("upgrades a node that was already dying at boot on its old image, holding it so the provider takes the new one", async () => {
+    const w = await launched();
+    const image = "sparkdreamnft/sparkdreamd-testnet-ssh:v9.9.9";
+    const { sentry, id } = await failingOnOldImage(w, image);
+    const opId = w.fleet.requestUpgrade(w.db.getLaunch("fl")!, ["sentry-0"], image);
+    const sigsBefore = w.signer.signed.length;
+
+    const result = await driveOps(w);
+    expect(result.status, w.db.getStep("fl", result.failedStep ?? "")?.error ?? "").toBe("completed");
+    expect(w.db.listFleetOps("fl").find((o) => o.id === opId)!.status).toBe("done");
+    // one tx, the update: nothing was rolled back
+    expect(w.signer.signed.length - sigsBefore).toBe(1);
+    expect(w.db.listFleetComponents("fl").find((c) => c.key === "sentry-0")!.image).toBe(image);
+    expect(w.db.stepOutput<{ rolledBack?: boolean }>("fl", `op${opId}:sentry-0:rollback`)?.rolledBack).toBeUndefined();
+    // held for the swap, and released on the new container
+    expect(w.services.ssh.execLog.some((e) => e.target === id && e.command.includes(".launcher-hold") && e.command.startsWith("echo"))).toBe(true);
+    expect(w.services.ssh.holds.has(id)).toBe(false);
+    expect(w.services.ssh.started.has(id)).toBe(true);
+    void sentry;
+  }, 120_000);
+
+  it("does not blame the new image, or roll back, when the old container could not be held and keeps failing", async () => {
+    const w = await launched();
+    const image = "sparkdreamnft/sparkdreamd-testnet-ssh:v9.9.9";
+    const { id } = await failingOnOldImage(w, image);
+    // its shell never answers: no boot window to place the hold in
+    w.services.ssh.failHosts.add(id);
+    const opId = w.fleet.requestUpgrade(w.db.getLaunch("fl")!, ["sentry-0"], image);
+    const sigsBefore = w.signer.signed.length;
+
+    const result = await driveOps(w);
+    expect(result.failedStep).toBe(`op${opId}:sentry-0:verify`);
+    const error = w.db.getStep("fl", result.failedStep!)!.error!;
+    expect(error).toContain(`its provider has not started ${image}`);
+    expect(error).toContain('the chain has applied the "artifact-inscriptions" upgrade');
+    expect(error).toContain("relaunch sentry-0");
+    // the update only: no rollback onto the image that could not run
+    expect(w.signer.signed.length - sigsBefore).toBe(1);
+    expect(w.db.listFleetComponents("fl").find((c) => c.key === "sentry-0")!.image).toBe(image);
   }, 120_000);
 
   it("rolls a sentry back when the new release cannot read the chain's state, and stops there", async () => {

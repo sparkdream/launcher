@@ -268,6 +268,9 @@ export class FakeProviderGateway {
   crashLooping = new Map<string, string>();
   /** The provider never started the pushed manifest: the failing container is the previous one. */
   crashLoopNotRolled = false;
+  /** A manifest replaces only a container that is up (held): what a
+   *  deployment with a persistent volume does with one that keeps failing. */
+  keepsFailingContainers = false;
 
   async leaseStatus(_creds: MtlsCredentials, hostUri: string, dseq: string): Promise<unknown> {
     if (this.apiDownDseqs.has(dseq)) {
@@ -880,6 +883,8 @@ export class FakeSsh {
   /** Attempts made against each crash-looping node, so the fake can refuse
    *  the ones that land in the restart backoff. */
   private haltingExecs = new Map<string, number>();
+  /** Containers carrying the mark a held node gets before its image is swapped. */
+  preswapMarks = new Set<string>();
   /** What `sparkdreamd version` reports per node. Unset → the node answers
    *  nothing, the case where repair must keep the recorded image. */
   nodeVersions = new Map<string, string>();
@@ -952,9 +957,16 @@ export class FakeSsh {
       else if (command.startsWith("rm -f")) this.heldHeights.delete(id);
       return ok(this.heldHeights.get(id) ?? "");
     }
+    if (command.includes(".launcher-preswap") && !command.includes(".launcher-hold")) {
+      if (command.startsWith("touch")) this.preswapMarks.add(id);
+      else if (command.includes("echo old")) return ok(this.preswapMarks.has(id) ? "old" : "new");
+      else return ok(this.preswapMarks.has(id) ? "marked" : "");
+      return ok();
+    }
     if (command.includes(".launcher-hold")) {
       if (command.startsWith("test -f")) return ok(this.holds.has(id) ? "held" : "");
       if (command.startsWith("rm -f")) {
+        this.preswapMarks.delete(id);
         this.holds.delete(id);
         // the entrypoint's hold loop ends and it starts the node
         if (this.heldContainers.delete(id)) this.started.add(id);
@@ -968,6 +980,7 @@ export class FakeSsh {
       this.containerRestarts.set(id, (this.containerRestarts.get(id) ?? 0) + 1);
       this.started.delete(id);
       // a new container: /tmp starts empty
+      this.preswapMarks.delete(id);
       this.backupStatus.delete(id);
       this.restoreStatus.delete(id);
       this.verifyStatus.delete(id);
@@ -1393,8 +1406,14 @@ export class FakeRpc {
    */
   stoppedHeights = new Map<string, { height: number; catchingUp: boolean }>();
 
+  /** URL fragments of nodes whose RPC answers nothing (a crash-looping node). */
+  deadUrls = new Set<string>();
+
   async status(url: string) {
     if (this.chainHalted) throw new Error(`rpc ${url}/status: connect ECONNREFUSED`);
+    for (const fragment of this.deadUrls) {
+      if (url.includes(fragment)) throw new TypeError("fetch failed");
+    }
     for (const [fragment, at] of this.stoppedHeights) {
       if (url.includes(fragment)) {
         return { latestBlockHeight: at.height, catchingUp: at.catchingUp };
@@ -1445,6 +1464,8 @@ export function fakeServices(): FakeWorld {
   ssh.chain = provider.chain;
   provider.onChainHash = (dseq) => api.deploymentHashes.get(dseq);
   provider.onNodeManifest = (sshId, waitMode) => {
+    // a new manifest re-creates the container: /tmp starts empty
+    if (!provider.keepsFailingContainers || ssh.heldContainers.has(sshId)) ssh.preswapMarks.delete(sshId);
     if (waitMode) {
       ssh.started.delete(sshId);
       ssh.crashLooping.delete(sshId);

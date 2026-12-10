@@ -216,6 +216,7 @@ import { readNtfySecrets } from "./components/ntfy.js";
 const MASTODON_OWNER = "mastodon-owner";
 /** Blocks per second a node replays at, before the fleet has measured its own (devnet, 2026-10). */
 const SYNC_RATE_DEFAULT = 5;
+
 /** A latest chain-data backup older than this is alerted (a moved node replays everything since). */
 const BACKUP_STALE_DAYS = 7;
 
@@ -275,6 +276,12 @@ import { assertCompiledFoundersMatch, assertMemberNames, assertNoSeasonUsername 
 import { referenceGenesisPath } from "./vendor.js";
 import { valoperAddress } from "./gentx.js";
 import { PRICING_DENOM } from "./render-sdl.js";
+import {
+  probeManifests,
+  upgradeBlockers,
+  upgradeWarnings,
+  type ManifestProbeResult,
+} from "./manifest-probe.js";
 import type { Services } from "./services.js";
 import { copySecretsDecrypted, copySecretsEncrypted, readSecretFile, writeSecretFile } from "./secrets.js";
 import { toSsh2CompatiblePrivateKey } from "./keys.js";
@@ -373,6 +380,23 @@ import {
 import { probeSaysConnected, SIGNER_CONNECTED_PROBE } from "./tmkms.js";
 
 import type { AddComponentParams, BattleWeb3Params, GasPriceParams, MastodonResizeParams, ReconfigureParams, RelaunchParams, RelayerPathsParams, ResetChainParams, RetargetParams, SwitchSentryParams, UpgradeParams, HaltUpgradeParams } from "./fleet-ops.js";
+// kept last: it reaches data-backup.ts, which must not be entered before the
+// modules above have loaded it (an import cycle through mastodon-backup.ts)
+import {
+  READINESS_FRESH_MS,
+  assembleReadiness,
+  backupFinding,
+  checkNode,
+  isChainNode,
+  storeReadiness,
+  storedReadiness,
+  usableBackup,
+  type NodeFinding,
+  type UpgradeReadiness,
+  manifestProbeDeps,
+  type UpgradeReadinessParams,
+} from "./upgrade-readiness.js";
+export type { UpgradeReadiness } from "./upgrade-readiness.js";
 
 /**
  * Fleet layer (M5, §5 day-2): wallet-scoped read-model reconciled against
@@ -525,6 +549,11 @@ export interface FleetView {
   minGasPrice?: string;
   gasDenom?: string;
   gasPriceProblem?: string;
+  /** Chain nodes whose provider refused the daily manifest probe: an upgrade
+   *  would not reach them (see FleetService.manifestProbeCheck). */
+  upgradeRisks?: string[];
+  /** the last "check upgrade readiness" result, while the fleet is still the one it checked */
+  upgradeReadiness?: UpgradeReadiness;
   components: ComponentView[];
   ops: Array<{
     id: number;
@@ -1259,6 +1288,8 @@ export class FleetService {
                 minGasPrice: spec.token.minGasPrice,
                 gasDenom: spec.token.baseDenom,
                 ...(problem ? { gasPriceProblem: problem } : {}),
+                ...(this.upgradeRisks(launch.id).length ? { upgradeRisks: this.upgradeRisks(launch.id) } : {}),
+                ...(this.lastUpgradeReadiness(launch.id) ? { upgradeReadiness: this.lastUpgradeReadiness(launch.id)! } : {}),
               };
             })()),
         components,
@@ -3253,7 +3284,7 @@ export class FleetService {
   async requestRelaunch(
     launch: LaunchRow,
     component: FleetComponentRow,
-    opts: { manualBid?: boolean; auto?: boolean; stayOn?: boolean; ahead?: boolean } = {},
+    opts: { manualBid?: boolean; auto?: boolean; stayOn?: boolean; ahead?: boolean; chainStopped?: boolean } = {},
   ): Promise<number> {
     // headscale relaunches through a dedicated flow (headscaleRelaunchSteps):
     // a naive redeploy re-keys the whole mesh. A shared-mesh fleet has no
@@ -3323,6 +3354,7 @@ export class FleetService {
       ...(opts.manualBid ? { manualBid: true } : {}),
       ...(opts.stayOn ? { stayOn: component.provider } : {}),
       ...(opts.ahead ? { ahead: true } : {}),
+      ...(opts.chainStopped ? { chainStopped: true } : {}),
       // started by auto-recovery: its txs may be signed with the grant
       ...(opts.auto ? { auto: true } : {}),
     });
@@ -3387,11 +3419,7 @@ export class FleetService {
 
   /** The latest backup a new node would restore, or why there is none. */
   private usableBackup(launch: LaunchRow): { record?: DataBackupRecord; reason: string } {
-    if (!lastDataBackup(this.db, launch.id)) return { reason: "this fleet has no chain-data backup" };
-    if (!autoRestoreEnabled(this.db, launch.id)) return { reason: "automatic restore from backups is off" };
-    const { record, blocker } = latestRestorable(this.db, launch.id, launchDirs(this.workRoot, launch.id).node);
-    if (!record) return { reason: blocker ?? "no backup can be restored" };
-    return { record, reason: "" };
+    return usableBackup(this.db, launch.id, launchDirs(this.workRoot, launch.id).node);
   }
 
   /**
@@ -3477,6 +3505,198 @@ export class FleetService {
    * backup, or only one older than BACKUP_STALE_DAYS, is alerted at most
    * once a day (a node it has to move would replay the chain for hours).
    */
+  /** A fleet's chain nodes, active ones only. */
+  private chainNodes(launch: LaunchRow): FleetComponentRow[] {
+    return (this.db.listFleetComponents(launch.id) as FleetComponentRow[]).filter(
+      (c) => c.state === "active" && isChainNode(c.key),
+    );
+  }
+
+  /** Ask each chain node's provider whether it still takes manifests (manifest-probe.ts). */
+  private async probeNodeManifests(launch: LaunchRow): Promise<ManifestProbeResult[]> {
+    const deps = manifestProbeDeps(this.services, this.mtlsCreds(launch), launchDirs(this.workRoot, launch.id).sdl);
+    return probeManifests(deps, launch.owner, this.chainNodes(launch));
+  }
+
+  /** The last daily probe's refusals, for the fleet view. */
+  upgradeRisks(launchId: string): string[] {
+    const raw = this.db.getSetting(`manifest-probe:${launchId}`);
+    if (!raw) return [];
+    const { results } = JSON.parse(raw) as { results: ManifestProbeResult[] };
+    // only nodes still on the deployment that was probed
+    const now = new Map((this.db.listFleetComponents(launchId) as FleetComponentRow[]).map((c) => [c.key, c.dseq]));
+    const live = results.filter((r) => now.get(r.key) === r.dseq);
+    return [...upgradeBlockers(live), ...upgradeWarnings(live.filter((r) => r.status === "refused"))];
+  }
+
+  /**
+   * Once a day, with the fleet settled: ask every chain node's provider
+   * whether it still takes manifests for the node's deployment. One that
+   * does not would refuse an upgrade's manifest too, and on a validator
+   * that leaves the chain halted at the upgrade height (devnet, 2026-12-09).
+   * Found days ahead, the node is moved with an ordinary relaunch.
+   */
+  async manifestProbeCheck(launchId: string): Promise<void> {
+    const launch = this.db.getLaunch(launchId);
+    if (!launch || launch.status === "aborted") return;
+    const spec = this.spec(launch);
+    if (isServicesFleet(spec)) return;
+    if (this.db.getStep(launch.id, "finalize")?.status !== "done") return;
+    const today = new Date().toISOString().slice(0, 10);
+    const dayKey = `manifest-probe-day:${launch.id}`;
+    if (this.db.getSetting(dayKey) === today) return;
+    this.db.setSetting(dayKey, today);
+    const results = await this.probeNodeManifests(launch);
+    this.db.setSetting(`manifest-probe:${launch.id}`, JSON.stringify({ at: new Date().toISOString(), results }));
+    for (const r of results.filter((x) => x.status === "refused")) {
+      const validator = r.key.startsWith("val-");
+      await this.notify(
+        launch,
+        r.key,
+        `${r.key}: provider not tracking its deployment`,
+        `${r.key}'s provider (${r.hostUri}) refuses the manifest the deployment already runs, so it would refuse an ` +
+          `upgrade's too${validator ? ", and the chain would stay halted at the upgrade height" : ""}. ` +
+          `Relaunch ${r.key} to another provider before the next upgrade.`,
+      );
+    }
+  }
+
+  /**
+   * Whether this fleet is ready for a chain upgrade, asked before a proposal
+   * is submitted or a halt upgrade is requested: each node's provider takes
+   * manifests and lets the launcher into the container, and there is a
+   * backup a node could be moved from, with how long such a move takes.
+   * Changes nothing.
+   */
+  async upgradeReadiness(launch: LaunchRow): Promise<UpgradeReadiness> {
+    const spec = this.spec(launch);
+    if (isServicesFleet(spec)) throw new Error("a services fleet runs no chain to upgrade");
+    const dirs = launchDirs(this.workRoot, launch.id);
+    const creds = this.mtlsCreds(launch);
+    const findings: NodeFinding[] = [];
+    for (const row of this.chainNodes(launch)) {
+      findings.push(await checkNode(this.services, creds, dirs.sdl, launch.owner, row));
+    }
+    const result = assembleReadiness(findings, backupFinding(this.db, launch.id, dirs.node));
+    storeReadiness(this.db, launch.id, result, findings.map((f) => f.probe));
+    return result;
+  }
+
+  /**
+   * Run the readiness check as a fleet op, so it shows its progress node by
+   * node and leaves its result on the fleet (upgrade-readiness.ts). It asks
+   * for an idle fleet: a check made while another operation changes a node's
+   * deployment would describe a fleet that is about to be different.
+   */
+  requestUpgradeReadiness(launch: LaunchRow): { opId: number; nodes: string[] } {
+    const spec = this.spec(launch);
+    if (isServicesFleet(spec)) throw new Error("a services fleet runs no chain to upgrade");
+    if (this.db.listFleetOps(launch.id, "active").length > 0) {
+      throw new Error("another operation is in progress: check upgrade readiness once it is done");
+    }
+    const nodes = this.chainNodes(launch).map((c) => c.key);
+    if (nodes.length === 0) throw new Error("this fleet has no running chain node to check");
+    const opId = this.db.createFleetOp(launch.id, "upgrade-readiness", { nodes } satisfies UpgradeReadinessParams);
+    return { opId, nodes };
+  }
+
+  /** The last readiness check's result, while the fleet is still the one it checked. */
+  lastUpgradeReadiness(launchId: string): UpgradeReadiness | null {
+    return storedReadiness(this.db, launchId);
+  }
+
+  /**
+   * What stands in the way of a halt upgrade requested now, or null. A
+   * validator whose provider no longer takes manifests leaves the chain
+   * halted at the height (devnet, 2026-12-09). A halt height can still be
+   * moved, so that request is refused; a plan halts the chain whatever the
+   * launcher does, so there it is said and left to the operator, with how
+   * long moving the node first would take. A check that cannot run stops
+   * nothing.
+   */
+  async haltUpgradeGate(
+    launch: LaunchRow,
+    planName?: string,
+  ): Promise<{ error: string } | { warnings: string[]; confirmPrompt: string } | null> {
+    // a check made minutes ago on this same fleet is not repeated
+    const last = this.lastUpgradeReadiness(launch.id);
+    const fresh = last && Date.now() - Date.parse(last.checkedAt) < READINESS_FRESH_MS ? last : null;
+    const ready = fresh ?? (await this.upgradeReadiness(launch).catch(() => null));
+    if (!ready) return null;
+    if (ready.blockers.length > 0 && !planName) {
+      return {
+        error:
+          `Not starting the halt upgrade:\n${ready.blockers.join("\n")}\n` +
+          "Nothing was changed. Start it again once that node has been moved.",
+      };
+    }
+    const said = [...ready.blockers, ...ready.warnings];
+    if (said.length === 0) return null;
+    const move =
+      ready.blockers.length === 0
+        ? ""
+        : ready.relaunchMinutes !== undefined
+          ? ` Moving one node takes about ${ready.relaunchMinutes} minutes from the latest backup: with that much ` +
+            "time before the plan height, cancel and relaunch it first. With less, go on: the chain halts at the " +
+            "plan height either way, and the node is moved there."
+          : " With time before the plan height, cancel and relaunch that node first.";
+    return { warnings: said, confirmPrompt: `Start the halt upgrade anyway?${move}` };
+  }
+
+  /**
+   * The halt upgrade stopped on its image swap with a validator not updated
+   * (its provider refuses the manifest, or does not answer): which
+   * validators, and the sentry already on the new image whose data they can
+   * start from. Null when the fleet is not in that state.
+   */
+  upgradeRecoveryPlan(launch: LaunchRow): { opId: number; validators: FleetComponentRow[]; source: FleetComponentRow | null } | null {
+    const op = this.db.listFleetOps(launch.id, "active").find((o) => o.kind === "halt-upgrade");
+    if (!op) return null;
+    const stepName = `op${op.id}:update-all`;
+    if (this.db.getStep(launch.id, stepName)?.status !== "error") return null;
+    const took = new Set(JSON.parse(this.db.getSetting(`swap-pushed:${launch.id}:${stepName}`) ?? "[]") as string[]);
+    const nodes = this.chainNodes(launch);
+    const validators = nodes.filter((c) => c.key.startsWith("val-") && !took.has(c.key));
+    if (validators.length === 0) return null;
+    return { opId: op.id, validators, source: nodes.find((c) => c.key.startsWith("sentry-") && took.has(c.key)) ?? null };
+  }
+
+  /**
+   * Get a halt upgrade past a validator its provider would not update, in
+   * the op's own run: copy the chain's data from a sentry that took the new
+   * image (the only state the new binary can start from; a backup taken
+   * before the upgrade makes it stop with "BINARY UPDATED BEFORE TRIGGER"),
+   * then move each such validator to another provider, where it starts on
+   * the new image from that copy. Both run ahead of the stopped upgrade,
+   * which then finds the validators updated and carries on. What took four
+   * hand-run operations and two wrong turns on the devnet (2026-12-09).
+   */
+  async requestUpgradeRecovery(launch: LaunchRow): Promise<{ backupOp: number; relaunchOps: number[]; validators: string[]; source: string }> {
+    const plan = this.upgradeRecoveryPlan(launch);
+    if (!plan) {
+      throw new Error("no halt upgrade of this fleet is stopped on a validator that was not updated");
+    }
+    if (!plan.source) {
+      throw new Error(
+        "no sentry took the new image, so there is no upgraded chain data to start the validator from: " +
+          "retry the step, or relaunch a sentry first",
+      );
+    }
+    const spec = this.spec(launch);
+    if (!dataBackupStorage(spec, launchDirs(this.workRoot, launch.id).secrets)) {
+      throw new Error("this fleet has no backup bucket to carry the chain data to the new validator: turn on the mesh backup first");
+    }
+    if (this.db.listFleetOps(launch.id, "active").some((o) => o.id !== plan.opId)) {
+      throw new Error("another operation is in progress beside the halt upgrade: let it finish first");
+    }
+    const backupOp = this.db.createFleetOp(launch.id, "data-backup", { source: plan.source.key, ahead: true });
+    const relaunchOps: number[] = [];
+    for (const v of plan.validators) {
+      relaunchOps.push(await this.requestRelaunch(launch, v, { ahead: true, chainStopped: true }));
+    }
+    return { backupOp, relaunchOps, validators: plan.validators.map((v) => v.key), source: plan.source.key };
+  }
+
   async backupStaleCheck(launchId: string): Promise<void> {
     const launch = this.db.getLaunch(launchId);
     if (!launch || launch.status === "aborted") return;
@@ -5409,6 +5629,7 @@ export class FleetService {
           "broadcast before the abort and may still take effect on-chain"
         : undefined;
     this.db.setFleetOpStatus(opId, "aborted");
+    if (op.kind === "upgrade-readiness") this.db.setFleetOpProgress(opId, null);
     // an abandoned add leaves its row mid-placement; close it so the
     // component can be added again (requestAddComponent takes closed rows)
     if (op.kind === "add-component") {

@@ -85,7 +85,10 @@ import {
   dataBackupSteps,
   dataBackupStorage,
   dataRestoreSteps,
+  awaitRecreatedUnderHold,
+  dropHold,
   haltedHoldCommands,
+  holdFailingNode,
   preUpgradeCopySteps,
   releaseNode,
   restoreChainData,
@@ -106,6 +109,7 @@ import {
 } from "./local-signer.js";
 import { readSecretFile } from "./secrets.js";
 import type { SshTarget } from "./services.js";
+import { upgradeReadinessSteps, type UpgradeReadinessParams } from "./upgrade-readiness.js";
 
 /**
  * Fleet operations (M5): relaunch (§5 "Component relaunch & close") and
@@ -160,6 +164,11 @@ export interface RelaunchParams {
    *  buildSteps): headscale's recovery, started while an automatic op waits
    *  on the mesh it brings back. */
   ahead?: boolean;
+  /** The chain is stopped whatever this node does (it is being moved in the
+   *  middle of a halt upgrade): its sentries hold still or stay silent until
+   *  the validators run the new image, so persist does not wait for them to
+   *  reach a head nobody is making. */
+  chainStopped?: boolean;
   /** The component was the fleet's serving sentry when the op was requested
    *  (serving-sentry.ts): its move takes the public domains and the mesh
    *  clients along. Absent on ops from before the role could move, where
@@ -995,6 +1004,17 @@ export function incompatibleReleaseReason(logs: string, awaitedPlan?: string): s
   if (needed && needed[1] !== awaitedPlan) {
     return `the chain is waiting for the "${needed[1]}" upgrade, which this release does not carry`;
   }
+  // The chain's data has been through an upgrade this binary has no handler
+  // for: a release older than the chain. It says so at the handshake on a
+  // later boot, and from block sync on the first one after a restore
+  // ("Failed to process committed block ... upgrade handler is missing").
+  const missing = /upgrade handler is missing for (\S+) upgrade plan/.exec(logs);
+  if (missing) {
+    return (
+      `this release is older than the chain: the chain has applied the "${missing[1]}" upgrade, and ` +
+      `the upgrade handler is missing for it in this binary`
+    );
+  }
   const handshake = /error during handshake: ([^\n]*)/.exec(logs);
   if (!handshake) return undefined;
   const detail = handshake[1]!.replace(/\x1b\[[0-9;]*m/g, "").replace(/"\s.*$/, "").trim();
@@ -1757,13 +1777,41 @@ export async function prepareNodeHome(
   spec: LaunchSpec,
   key: string,
   target: SshTarget,
-  opts: { withoutSigningKey?: boolean } = {},
+  opts: { withoutSigningKey?: boolean; opId?: number } = {},
+): Promise<void> {
+  // the step runs for many minutes on a node nobody can see yet (a restore
+  // of 6 GB took 20, seen live 2026-12-09), so the op says what it is on
+  const startedAt = Date.now();
+  const phase = (label: string) => {
+    if (!opts.opId) return;
+    ctx.db.setFleetOpProgress(opts.opId, {
+      label,
+      elapsedSeconds: Math.round((Date.now() - startedAt) / 1000),
+      updatedAt: new Date().toISOString(),
+    });
+  };
+  try {
+    phase(`waiting for ${key}'s new container to answer`);
+    await prepareNodeHomeStages(ctx, spec, key, target, opts, phase);
+  } finally {
+    if (opts.opId) ctx.db.setFleetOpProgress(opts.opId, null);
+  }
+}
+
+async function prepareNodeHomeStages(
+  ctx: StepCtx,
+  spec: LaunchSpec,
+  key: string,
+  target: SshTarget,
+  opts: { withoutSigningKey?: boolean; opId?: number },
+  phase: (label: string) => void,
 ): Promise<void> {
   const isValidator = key.startsWith("val-");
   const valIndex = isValidator ? Number(key.split("-")[1]) : -1;
   // upload node data (same node key → same node ID, §5) — new volume
   const bundle = path.join(ctx.dirs.bundles, `${key}.tgz`);
   await awaitContainer(ctx, key, target);
+  phase(`uploading ${key}'s keys and config`);
   await ctx.services.ssh.upload(target, bundle, "/tmp/node-data.tgz");
   await ctx.services.ssh.exec(
     target,
@@ -1818,7 +1866,8 @@ export async function prepareNodeHome(
   }
   // the fleet's latest chain-data backup, when it has one: the node starts
   // from there instead of replaying the chain from block 1 (or state-syncing)
-  await restoreChainData(ctx, spec, key, target);
+  phase(`looking for a chain-data backup ${key} can start from`);
+  await restoreChainData(ctx, spec, key, target, opts.opId);
 }
 
 /**
@@ -2216,6 +2265,22 @@ export function relaunchSteps(
         sdl = sdl.replace(/TS_AUTHKEY=[^\n"']*/g, `TS_AUTHKEY=${authkey}`);
         // fresh volume must wait for node-data again (no-op for components)
         sdl = gateForFreshVolume(sdl);
+        // A chain node moves onto the fleet's image, whatever its own SDL
+        // was left naming. The file follows the node through upgrades, so a
+        // node an upgrade never reached still names the old image: seen live
+        // 2026-12-09, devnet sentry-1 (held back by a halt upgrade that was
+        // then abandoned) was relaunched on v1.1.3, restored the backup taken
+        // after the upgrade and panicked on its first block ("upgrade
+        // handler is missing"). The backup it restores is one the fleet's
+        // image can run (restoreBlocker); the old image often cannot.
+        if (!stateless) {
+          const fleetImage = spec.images.sparkdreamd;
+          const named = /image: (.*)/.exec(sdl)?.[1]?.trim();
+          if (named && named !== fleetImage) {
+            ctx.log(`${key}: its SDL still named ${named}; relaunching it on the fleet's image ${fleetImage}`);
+            sdl = sdl.replace(/image: .*/g, `image: ${fleetImage}`);
+          }
+        }
         // the peers this component tunnels to may have moved since its env
         // was last written (their own relaunch, a headscale re-key) — deploy
         // with their CURRENT addresses so the fresh container comes up
@@ -2575,7 +2640,7 @@ export function relaunchSteps(
     async run(ctx) {
       const row = componentRow(ctx, key);
       const target = rowTarget(ctx, row);
-      await prepareNodeHome(ctx, spec, key, target);
+      await prepareNodeHome(ctx, spec, key, target, { opId });
       // no close step: a node added to the fleet (add-sentry), which has
       // no old address to replace and is appended to its peers instead
       const close = ctx.output<{ oldTailnetIp: string | null }>(p("close"));
@@ -2622,6 +2687,10 @@ export function relaunchSteps(
       // replay panicked, i.e. a crash loop. The node boots exactly once,
       // entrypoint-owned, when persist flips WAIT_FOR_CONFIG off.
       ctx.db.setComponentState(ctx.launchId, key, "active");
+      // the row says what the new deployment runs (it kept the old node's
+      // tag otherwise: val-0 read v1.1.3 while running v1.1.4)
+      const deployed = /image: (.*)/.exec(fs.readFileSync(sdlOf(ctx), "utf8"))?.[1]?.trim();
+      if (deployed) ctx.db.updateComponentRuntime(ctx.launchId, key, { image: deployed });
       return { gated: true };
     },
   });
@@ -2755,8 +2824,18 @@ export function relaunchSteps(
       // and a stopped chain streams no moving snapshot to interrupt, so a
       // sentry holding still at its stored height counts as back. Seen live
       // 2026-11-01: devnet val-0 redeploy failed persist at 17032.
-      const chainWaitsOnThis = isValidator && !spec.join && spec.topology.validators.count === 1;
+      const chainWaitsOnThis =
+        isValidator && !spec.join && (spec.topology.validators.count === 1 || params.chainStopped === true);
       const FLAT_SAMPLES = 6;
+      // On that same stopped chain, a sentry whose RPC never answers at all
+      // after its restart is not waited out either: it serves no snapshot
+      // to interrupt, and the chain it would have to catch up with exists
+      // only once this validator boots. Seen live 2026-12-09: devnet val-0
+      // was moved in the middle of a plan upgrade, sentry-1 was still on the
+      // old image (crash-looping on "UPGRADE NEEDED" at the plan height, so
+      // no RPC), persist failed on it and the validator never booted, with
+      // the chain halted behind exactly that boot.
+      const SILENT_SAMPLES = 24;
       for (const { row: r } of pushed) {
         let ok = false;
         let lastProblem = "unreachable";
@@ -2782,6 +2861,14 @@ export function relaunchSteps(
             }
           } catch (e) {
             lastProblem = String(e).slice(0, 80);
+            if (chainWaitsOnThis && lastHeight < 0 && i + 1 >= SILENT_SAMPLES) {
+              ctx.log(
+                `${r.key}: its RPC has not answered since its restart (${lastProblem}); the chain is ` +
+                  `stopped until ${key} signs again, so booting ${key} without it. Check ${r.key} ` +
+                  "once the chain moves (a node left on an older image needs its upgrade)",
+              );
+              ok = true;
+            }
           }
         }
         if (!ok) {
@@ -3862,6 +3949,63 @@ async function swapComponentImage(
   return { services: swapped, txSkipped: onChain?.hash === wantHash };
 }
 
+/** What a node's update step found and did, for its verify step. */
+interface UpgradeUpdateOutput {
+  /** Why the node was dying at every boot before the image changed, if it was. */
+  failingBefore?: string;
+  /** Stopped under the launcher hold for the swap: verify releases it. */
+  held?: boolean;
+}
+
+/**
+ * Why a chain node is dying at boot right now, or undefined when it serves
+ * RPC or its log shows no such failure.
+ */
+async function bootFailure(ctx: StepCtx, row: FleetComponentRow): Promise<string | undefined> {
+  if ((await nodeSelfHeight(ctx, row)) !== undefined) return undefined;
+  try {
+    const logs = await ctx.services.provider.leaseLogs(loadCert(ctx), row.host_uri, row.dseq, 1, 1, HALT_LOG_TAIL);
+    return incompatibleReleaseReason(logs);
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Swap a chain node's image when the node is dying at every boot: held
+ * first, so its provider replaces the container at all (holdFailingNode),
+ * and left held on the new container for the caller to release. Returns
+ * whether it is held; when the hold could not be placed (its shell never
+ * answered) the image is swapped as for any node.
+ */
+async function swapFailingNodeImage(
+  ctx: StepCtx,
+  spec: LaunchSpec,
+  key: string,
+  image: string,
+  txStep: string,
+  extraMsgs: (owner: string) => Promise<Msg[]>,
+): Promise<{ services: string[]; txSkipped: boolean; held: boolean }> {
+  let held = false;
+  try {
+    await holdFailingNode(ctx, key, (command) => execOnHaltingNode(ctx, componentRow(ctx, key), command, 60));
+    held = true;
+  } catch (e) {
+    ctx.log(
+      `${key}: could not stop it under the launcher hold (${(e instanceof Error ? e.message : String(e)).slice(0, 200)}); ` +
+        "swapping its image anyway, which its provider may not apply while its container keeps failing",
+    );
+  }
+  const r = await swapComponentImage(ctx, spec, key, image, txStep, extraMsgs);
+  if (held && !(await awaitRecreatedUnderHold(ctx, key))) {
+    throw new Error(
+      `${key}: its provider has not started ${image} ten minutes after taking the manifest, though its ` +
+        `container was healthy under the launcher hold. Retry, or relaunch ${key} (it then starts on the fleet's image)`,
+    );
+  }
+  return { ...r, held };
+}
+
 /** A node's verify outcome when it did not come up on the new image. */
 interface UpgradeVerifyOutput {
   healthy: boolean;
@@ -3934,6 +4078,21 @@ export function upgradeSteps(opId: number, params: UpgradeParams, spec: LaunchSp
           ctx.log("AKT oracle price unavailable — upgrade fee skipped");
           return [];
         };
+        if (isNode) {
+          // A node already dying at boot on its current image (one an
+          // upgrade passed over, on data the upgrade migrated) is the node
+          // this upgrade is for, and the one its provider will not replace
+          // as it is. Pinned: the step re-runs after the signature, when
+          // the held node shows nothing any more.
+          const failingBefore = await pinnedValue(ctx, `op${opId}-${key}-failing`, async () =>
+            (await bootFailure(ctx, componentRow(ctx, key))) ?? "",
+          );
+          if (failingBefore) {
+            ctx.log(`${key}: not running on its current image (${failingBefore}); holding it for the swap`);
+            const r = await swapFailingNodeImage(ctx, spec, key, params.image, p("update"), fee);
+            return { image: params.image, ...r, failingBefore };
+          }
+        }
         const r = await swapComponentImage(ctx, spec, key, params.image, p("update"), fee);
         return { image: params.image, ...r };
       },
@@ -4015,6 +4174,13 @@ export function upgradeSteps(opId: number, params: UpgradeParams, spec: LaunchSp
           );
         }
         const row = componentRow(ctx, key);
+        const updated = ctx.output<UpgradeUpdateOutput>(p("update")) ?? {};
+        // held for the swap: the new container is up with the node stopped,
+        // and starts it once the hold goes
+        if (updated.held) {
+          await dropHold(ctx, key);
+          ctx.log(`${key}: on the new image; hold released, the node starts now`);
+        }
         // persistent volume → same tailnet IP, supervised restart (§5): the
         // gate is "node back and progressing" before the next component.
         // Probe failures are expected while the provider restarts the
@@ -4037,11 +4203,22 @@ export function upgradeSteps(opId: number, params: UpgradeParams, spec: LaunchSp
             const logs = await ctx.services.provider.leaseLogs(
               loadCert(ctx), row.host_uri, row.dseq, 1, 1, HALT_LOG_TAIL,
             );
-            return incompatibleReleaseReason(logs);
+            const reason = incompatibleReleaseReason(logs);
+            // The failure the node already showed on its OLD image, and no
+            // new container to have said it again: the log is still the
+            // previous container's, and says nothing about the new image.
+            // Rolling back on it put devnet sentry-1 back on the very image
+            // that could not run (2026-12-09).
+            if (reason && reason === updated.failingBefore && !updated.held) {
+              staleLog = true;
+              return undefined;
+            }
+            return reason;
           } catch {
             return undefined; // mid-restart: no stream to read yet
           }
         };
+        let staleLog = false;
         for (let i = 0; i < 60; i++) {
           if (key.startsWith("sentry-")) {
             // a sentry proves itself over its public RPC — height progress
@@ -4095,9 +4272,16 @@ export function upgradeSteps(opId: number, params: UpgradeParams, spec: LaunchSp
           await ctx.services.sleep(5000);
         }
         if (!served) {
-          const reason =
-            (await incompatible()) ??
-            `it never came up on the new image (last: ${lastNote || "no probe ran"})`;
+          const found = await incompatible();
+          if (!found && staleLog) {
+            throw new Error(
+              `${key}: its provider has not started ${params.image}. Its log still shows the failure it had ` +
+                `on its previous image (${updated.failingBefore}), and a deployment with a persistent volume ` +
+                "keeps a failing container until it is healthy. The launcher could not stop the node under " +
+                `its hold to get past that; retry, or relaunch ${key} (it then starts on the fleet's image)`,
+            );
+          }
+          const reason = found ?? `it never came up on the new image (last: ${lastNote || "no probe ran"})`;
           return { healthy: false, reason };
         }
         throw new Error(
@@ -4122,7 +4306,10 @@ export function upgradeSteps(opId: number, params: UpgradeParams, spec: LaunchSp
           );
         }
         ctx.log(`${key}: ${verify.reason}; rolling back to ${prev}`);
-        await swapComponentImage(ctx, spec, key, prev, p("rollback"), async () => []);
+        // the node is dying at boot on the new image, so its provider would
+        // keep that container too: hold it for the way back as for the way in
+        const back = await swapFailingNodeImage(ctx, spec, key, prev, p("rollback"), async () => []);
+        if (back.held) await dropHold(ctx, key);
         // the op recorded the new image in the spec at request time; put the
         // old one back so relaunches and resets render what actually works
         restoreSpecImages(ctx, params.image, params.previousSpecImages);
@@ -7227,6 +7414,7 @@ function buildSteps(
     if (op.kind === "node-resize") steps.push(...nodeResizeSteps(op.id, params, spec));
     if (op.kind === "upgrade") steps.push(...upgradeSteps(op.id, params, spec));
     if (op.kind === "halt-upgrade") steps.push(...haltUpgradeSteps(op.id, params, spec));
+    if (op.kind === "upgrade-readiness") steps.push(...upgradeReadinessSteps(op.id, params as UpgradeReadinessParams, spec));
     if (op.kind === "retarget") steps.push(...retargetSteps(op.id, params, spec));
     if (op.kind === "reset-chain") steps.push(...resetChainSteps(op.id, params, spec));
     if (op.kind === "unjail") steps.push(...unjailSteps(op.id, params, spec));

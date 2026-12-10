@@ -9,7 +9,7 @@ import { runWithSigner } from "../src/engine.js";
 import { FleetService } from "../src/fleet.js";
 import { buildOpSteps, buildPreLaunchOpSteps } from "../src/fleet-ops.js";
 import { allSteps } from "../src/index.js";
-import { BACKUP_SCRIPT, dataBackups, lastDataBackup, presignGet, VERIFY_SCRIPT } from "../src/data-backup.js";
+import { BACKUP_SCRIPT, dataBackups, lastDataBackup, presignGet, restoreProgress, VERIFY_SCRIPT } from "../src/data-backup.js";
 import { setAlertSettings } from "../src/incidents.js";
 import { fakeServices, FakeSigner, type FakeWorld } from "./fakes.js";
 
@@ -587,6 +587,46 @@ describe("restoring chain data", () => {
     expect(w.services.ssh.restoredFrom.get(sshId(w, "val-0"))).toBe(dataBackups(w.db, "fl")[0]!.name);
   }, 240_000);
 
+  it("the relaunch says what its configure step is on, and how far the restore is", async () => {
+    // 2026-12-09 devnet: val-0's configure ran 20 minutes restoring 6 GB and
+    // showed nothing but "relaunch in progress"
+    const w = await backedUp();
+    const before = row(w, "val-0");
+    await w.fleet.requestRelaunch(w.db.getLaunch("fl")!, before);
+    w.services.api.leaseStates.set(before.dseq, "closed");
+    w.services.ssh.failHosts.add(`${before.ssh_host}:${before.ssh_port}`);
+    const labels: string[] = [];
+    const set = w.db.setFleetOpProgress.bind(w.db);
+    w.db.setFleetOpProgress = (id, progress) => {
+      if (progress) labels.push(progress.label);
+      set(id, progress);
+    };
+    expect((await driveOps(w)).status).toBe("completed");
+    expect(labels.some((l) => l.includes("waiting for val-0's new container"))).toBe(true);
+    expect(labels.some((l) => l.includes("uploading val-0's keys and config"))).toBe(true);
+    const height = dataBackups(w.db, "fl")[0]!.height;
+    expect(labels.some((l) => l.includes(`restoring val-0's chain data from the backup at height ${height}`))).toBe(true);
+    // and nothing is left on the op once it is over
+    const op = w.db.listFleetOps("fl").find((o) => o.kind === "relaunch")!;
+    expect(op.progress_json ?? null).toBeNull();
+  }, 240_000);
+
+  it("measures a restore against the size its backup recorded, when it recorded one", () => {
+    const record = { name: "data-20261209T200000Z-h585900.tar.zst.age", height: 585900, takenAt: "2026-12-09T20:00:00Z", from: "sentry-0" };
+    const sized = restoreProgress("val-0", { ...record, dataMb: 6000 }, 600, 3000);
+    expect(sized.label).toBe("restoring val-0's chain data from the backup at height 585900 (3,000 of 6,000 MB)");
+    expect(sized.percent).toBe(50);
+    expect(sized.etaSeconds).toBe(600);
+    expect(sized.elapsedSeconds).toBe(600);
+    // du can end a little past the recorded size: never over 100%
+    expect(restoreProgress("val-0", { ...record, dataMb: 6000 }, 1200, 6010).percent).toBe(100);
+    // an older backup has no size: the megabytes alone, no bar and no guess
+    const unsized = restoreProgress("val-0", record, 600, 3000);
+    expect(unsized.label).toBe("restoring val-0's chain data from the backup at height 585900 (3,000 MB)");
+    expect(unsized.percent).toBeUndefined();
+    expect(unsized.etaSeconds).toBeUndefined();
+  });
+
   it("a restore that dies is stopped before the relaunched node starts, which then syncs from peers", async () => {
     const w = await backedUp();
     const before = row(w, "val-0");
@@ -683,6 +723,55 @@ describe("the copy a halt upgrade keeps of the chain's state before it", () => {
     expect(w.services.ssh.execLog.filter((e) => e.command.includes("halt-height ="))).toEqual([]);
     w.db.close();
   }, 240_000);
+
+  it("moves a validator its provider would not update, from an upgraded sentry's data, and finishes the upgrade", async () => {
+    // 2026-12-09 devnet: the plan halted the chain, a sentry took the new
+    // image, val-0's provider refused its manifest, and the chain stayed
+    // down through four hand-run operations
+    const w = await launched();
+    const plan = "phoenix-index";
+    planHalts(w, plan, 10);
+    const before = row(w, "val-0");
+    w.services.provider.manifestUnchangedDseqs.add(before.dseq);
+    const opId = w.fleet.requestHaltUpgrade(w.db.getLaunch("fl")!, image, 10, plan);
+
+    const stopped = await driveOps(w);
+    expect(stopped.failedStep).toBe(`op${opId}:update-all`);
+    const error = w.db.getStep("fl", stopped.failedStep!)!.error!;
+    expect(error).toContain("Not updated: val-0");
+    // nothing to recover from before the swap stopped, and now one validator
+    const recovery = w.fleet.upgradeRecoveryPlan(w.db.getLaunch("fl")!)!;
+    expect(recovery.validators.map((v) => v.key)).toEqual(["val-0"]);
+    expect(recovery.source!.key).toBe("sentry-0");
+
+    const started = await w.fleet.requestUpgradeRecovery(w.db.getLaunch("fl")!);
+    expect(started).toMatchObject({ validators: ["val-0"], source: "sentry-0" });
+    w.services.api.leaseStates.set(before.dseq, "closed");
+    w.services.ssh.failHosts.add(`${before.ssh_host}:${before.ssh_port}`);
+
+    const result = await driveOps(w);
+    expect(result.failedStep, w.db.getStep("fl", result.failedStep ?? "")?.error ?? "").toBeUndefined();
+    for (const o of w.db.listFleetOps("fl")) expect(`${o.kind}:${o.status}`).toBe(`${o.kind}:done`);
+
+    // the validator moved, onto the new image, from the copy taken off the upgraded sentry
+    const after = row(w, "val-0");
+    expect(after.dseq).not.toBe(before.dseq);
+    expect(after.image).toBe(image);
+    const copy = dataBackups(w.db, "fl").find((b) => !b.kept)!;
+    expect(copy).toMatchObject({ from: "sentry-0", verified: true });
+    expect(w.services.ssh.restoredFrom.get(sshId(w, "val-0"))).toBe(copy.name);
+    // and the upgrade went on to its end: every node on the image, the held sentry released
+    for (const c of nodes(w)) expect(c.image).toBe(image);
+    expect(w.services.ssh.holds.size).toBe(0);
+    w.db.close();
+  }, 300_000);
+
+  it("offers no recovery when no halt upgrade is stopped on a validator", async () => {
+    const w = await launched();
+    expect(w.fleet.upgradeRecoveryPlan(w.db.getLaunch("fl")!)).toBeNull();
+    await expect(w.fleet.requestUpgradeRecovery(w.db.getLaunch("fl")!)).rejects.toThrow(/no halt upgrade/);
+    w.db.close();
+  }, 120_000);
 
   it("with a halt-height upgrade the held sentry keeps its halt until its copy is safe", async () => {
     const w = await launched();

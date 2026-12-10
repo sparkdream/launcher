@@ -3374,6 +3374,37 @@ export default function Page() {
           >
             Retry
           </button>
+          {/* a halt upgrade whose validator was not updated (its provider
+              refuses the manifest): the chain is halted on that node, and
+              retrying only helps if the provider has recovered */}
+          {/:update-all$/.test(failedStep.name) && /Not updated: .*val-\d+/.test(failedStep.error ?? "") && (
+            <button
+              className="btn"
+              style={{ marginLeft: 8 }}
+              title="Copies the chain data from a sentry that took the new image, moves each validator that was not updated to another provider where it starts from that copy, then carries on with this upgrade. Each step asks for its signature as usual."
+              onClick={async () => {
+                if (!launchId) return;
+                if (
+                  !window.confirm(
+                    "Move the validator that was not updated to another provider and continue the upgrade?\n\n" +
+                      "The launcher copies the chain data from a sentry already on the new image, relaunches the " +
+                      "validator from that copy, then carries on with this upgrade. The chain stays halted until " +
+                      "the validator is back (about half an hour for a few GB of chain data).",
+                  )
+                )
+                  return;
+                try {
+                  const { upgradeRecovery } = await import("../lib/api");
+                  const r = await upgradeRecovery(launchId);
+                  showToast(`copying ${r.source}'s chain data, then moving ${r.validators.join(", ")}`);
+                } catch (e) {
+                  setError(String(e));
+                }
+              }}
+            >
+              Move the validator and continue
+            </button>
+          )}
         </div>
       )}
       {/* paused with nothing failed, waiting or to sign (a re-place whose close
@@ -6164,6 +6195,25 @@ export default function Page() {
                             {chainFleet && !shutDown && active.length > 0 && (
                               <button
                                 className="btn"
+                                title="Before a chain upgrade (and before its proposal): ask every node's provider whether it still takes manifests and lets the launcher into the container, and whether there is a backup to move a node from. Runs as an operation, node by node, and changes nothing; the result stays on the fleet."
+                                onClick={async () => {
+                                  setError(null);
+                                  try {
+                                    const { startUpgradeReadiness } = await import("../lib/api");
+                                    const r = await startUpgradeReadiness(f.launchId);
+                                    showToast(`checking ${r.nodes.join(", ")}: the result appears on the fleet when it is done`);
+                                    openLaunch(f.launchId);
+                                  } catch (e) {
+                                    setError(String(e));
+                                  }
+                                }}
+                              >
+                                check upgrade readiness
+                              </button>
+                            )}
+                            {chainFleet && !shutDown && active.length > 0 && (
+                              <button
+                                className="btn"
                                 title="Set halt-height back to 0 on every chain node. Recovery for a halt-height upgrade abandoned before it cleared the setting itself: until it is cleared, a node that stopped at the halt height halts again on every restart, and nothing else in the launcher edits it. Nothing is started — restart a halted node to resume on its current image, or run an upgrade to bring it back on a new one."
                                 onClick={() => fleetAction(f.launchId, active[0]!.dseq, "clear-halt-height")}
                               >
@@ -6522,7 +6572,9 @@ export default function Page() {
                             onClick={async () => {
                               if (
                                 !window.confirm(
-                                  `Abandon the in-progress ${o.kind}? Its new deployment is closed (escrow refunded) and you can relaunch fresh.`,
+                                  o.kind === "upgrade-readiness"
+                                    ? "Abandon the readiness check? It changes nothing either way."
+                                    : `Abandon the in-progress ${o.kind}? Its new deployment is closed (escrow refunded) and you can relaunch fresh.`,
                                 )
                               )
                                 return;
@@ -6647,6 +6699,44 @@ export default function Page() {
                           ))}
                       </details>
                     )}
+                    {chainFleet && !shutDown && f.upgradeReadiness && (() => {
+                      const r = f.upgradeReadiness;
+                      const colour =
+                        r.blockers.length > 0 ? "var(--red-text)" : r.warnings.length > 0 ? "var(--amber-text)" : "var(--ok)";
+                      return (
+                        <details className="dim-note pill">
+                          <summary title="What the last check upgrade readiness run found. It is dropped when a node is relaunched, added or removed, since it no longer describes the fleet.">
+                            Upgrade readiness{" "}
+                            <b style={{ color: colour }}>
+                              {r.blockers.length > 0 ? "Not ready" : r.warnings.length > 0 ? "Warnings" : "Ready"}
+                            </b>
+                          </summary>
+                          <div>Checked {new Date(r.checkedAt).toLocaleString()}</div>
+                          {r.nodes.map((n) => (
+                            <div key={n.key}>
+                              {n.key}: manifest {n.manifest}
+                              {n.manifestDetail && n.manifest !== "refused" ? ` (${n.manifestDetail})` : ""}, container shell {n.shell}
+                            </div>
+                          ))}
+                          <div>
+                            {r.backup
+                              ? `Backup to move a node from: height ${r.backup.height.toLocaleString("en-US")}, ${r.backup.ageHours} h old at the check` +
+                                (r.relaunchMinutes !== undefined ? `; moving one node takes about ${r.relaunchMinutes} minutes` : "")
+                              : "No backup to move a node from"}
+                          </div>
+                          {r.blockers.map((b) => (
+                            <div key={b} style={{ color: "var(--red-text)" }}>
+                              Fix before the upgrade: {b}
+                            </div>
+                          ))}
+                          {r.warnings.map((w) => (
+                            <div key={w} style={{ color: "var(--amber-text)" }}>
+                              {w}
+                            </div>
+                          ))}
+                        </details>
+                      );
+                    })()}
                     {prefs && (prefs.avoid.length > 0 || prefs.prefer.length > 0) && (
                       <details className="dim-note pill">
                         <summary title="Providers to prefer or avoid when placing and moving components. These lists apply to every launch on this wallet.">
@@ -6693,6 +6783,11 @@ export default function Page() {
                     {f.gasPriceProblem && !shutDown && (
                       <span className="dim-note" style={{ flexBasis: "100%", color: "var(--amber-text)" }}>
                         Minimum gas price {f.minGasPrice} {f.gasDenom}: {f.gasPriceProblem}. Fix it with gas price….
+                      </span>
+                    )}
+                    {chainFleet && !shutDown && (f.upgradeRisks?.length ?? 0) > 0 && (
+                      <span className="dim-note" style={{ flexBasis: "100%", color: "var(--amber-text)" }}>
+                        Not ready for a chain upgrade: {f.upgradeRisks!.join(" ")}
                       </span>
                     )}
                     {chainFleet && !shutDown && (f.dataBackups?.scratchSync || (f.dataBackups?.latestAgeDays ?? 0) > 7) && (
@@ -7260,7 +7355,11 @@ export default function Page() {
                                   >
                                     top-up
                                   </button>
-                                  {isComponentKey(c.key) && (
+                                  {/* a single chain node too: the one an upgrade left
+                                      behind (held back, then the op abandoned) is brought
+                                      onto the fleet's image without rolling the nodes that
+                                      already run it */}
+                                  {(isComponentKey(c.key) || /^(val|sentry)-\d+$/.test(c.key)) && (
                                     <button
                                       className="btn"
                                       title={`Swap just this component's image (current: ${c.image}). One deployment update; the service fee is added.`}

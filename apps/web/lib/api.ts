@@ -537,6 +537,10 @@ export interface FleetSummary {
     minGasPrice?: string;
     gasDenom?: string;
     gasPriceProblem?: string;
+    /** chain nodes whose provider refused the daily manifest probe */
+    upgradeRisks?: string[];
+    /** the last "check upgrade readiness" result, while the fleet is still the one it checked */
+    upgradeReadiness?: UpgradeReadiness;
     components: ComponentView[];
     ops: Array<{
       id: number;
@@ -1616,4 +1620,43 @@ export async function postSignedGentxTx(
       body: JSON.stringify({ valIndex, signedTx }),
     }),
   );
+}
+
+/** What the conductor found when asked whether a fleet is ready for a chain upgrade. */
+export interface UpgradeReadiness {
+  checkedAt: string;
+  nodes: Array<{
+    key: string;
+    provider: string;
+    image: string | null;
+    manifest: "accepted" | "refused" | "unreachable" | "skipped";
+    manifestDetail?: string;
+    shell: "ok" | "no answer";
+  }>;
+  backup: { name: string; height: number; ageHours: number; dataMb?: number } | null;
+  relaunchMinutes?: number;
+  blockers: string[];
+  warnings: string[];
+}
+
+/**
+ * Start the readiness check: an operation that asks every chain node's
+ * provider and changes nothing. Its result arrives on the fleet
+ * (FleetSummary fleets[].upgradeReadiness) when the operation is done.
+ */
+export async function startUpgradeReadiness(launchId: string): Promise<{ opId: number; nodes: string[] }> {
+  const res = await afetch(`/api/fleet/${launchId}/upgrade-readiness`, { method: "POST" });
+  if (!res.ok) {
+    const body = (await res.json().catch(() => null)) as { error?: string } | null;
+    throw new Error(body?.error ?? `upgrade readiness: HTTP ${res.status}`);
+  }
+  return res.json() as Promise<{ opId: number; nodes: string[] }>;
+}
+
+/** Move the validators a stopped halt upgrade could not update, then let it carry on. */
+export async function upgradeRecovery(launchId: string): Promise<{ validators: string[]; source: string }> {
+  const res = await afetch(`/api/fleet/${launchId}/upgrade-recovery`, { method: "POST" });
+  const body = (await res.json().catch(() => null)) as { error?: string; validators?: string[]; source?: string } | null;
+  if (!res.ok) throw new Error(body?.error ?? `upgrade recovery: HTTP ${res.status}`);
+  return { validators: body?.validators ?? [], source: body?.source ?? "" };
 }

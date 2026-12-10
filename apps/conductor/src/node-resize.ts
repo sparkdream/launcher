@@ -423,7 +423,7 @@ export function nodeResizeSteps(opId: number, params: NodeResizeParams, spec: La
       name: p("stage"),
       async run(ctx) {
         const target = stagedTarget(ctx);
-        await prepareNodeHome(ctx, spec, key, target, { withoutSigningKey: true });
+        await prepareNodeHome(ctx, spec, key, target, { withoutSigningKey: true, opId });
         await ctx.services.ssh.exec(target, `cp ${CONFIG} ${STAGED_ORIGINAL}`);
 
         let stagedIp = "";

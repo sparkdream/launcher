@@ -332,6 +332,11 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
           // no usable chain-data backup (or only an old one): a moved node
           // would replay the chain for hours; alerted at most once a day
           await fleet.backupStaleCheck(launch.id).catch(() => {});
+          // a provider that no longer takes manifests for a node would
+          // refuse an upgrade's too: asked once a day, the fleet settled
+          if (!running.has(launch.id)) {
+            await fleet.manifestProbeCheck(launch.id).catch((e) => app.log.warn(`launch ${launch.id}: manifest probe: ${e}`));
+          }
           // a tmkms signer on this machine: repoint a stale addr, restart a
           // signer that lost its session (never while the launch is driven)
           if (!running.has(launch.id)) await fleet.signerWatchdog(launch.id).catch(() => {});
@@ -1140,6 +1145,15 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
         }
         const goneHalt = await imageUnavailable(body.image);
         if (goneHalt) return reply.status(409).send({ error: goneHalt });
+        // Is every node's provider still taking manifests? A validator's
+        // that is not leaves the chain halted at the height (devnet,
+        // 2026-12-09). A halt height can still be moved, so that is refused;
+        // a plan halts the chain whatever the launcher does, so that is said
+        // and left to the operator. A check that cannot run stops nothing.
+        if (!body.confirm) {
+          const gate = await fleet.haltUpgradeGate(launch, planName || undefined);
+          if (gate) return reply.status(409).send(gate);
+        }
         const opId = fleet.requestHaltUpgrade(launch, body.image, body.haltHeight, planName || undefined);
         drive(launchId, spec);
         return { status: "halt-upgrade-started", opId };
@@ -1470,6 +1484,40 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
 
   // a services fleet spec (kind: services) drafted from this fleet's
   // Mastodon settings: the launcher's "services spec" action
+  // Is the fleet ready for a chain upgrade? Asked before a proposal is
+  // submitted: an op that probes every node's provider and changes nothing.
+  // Its result is kept on the fleet (FleetView.upgradeReadiness).
+  app.post("/api/fleet/:launchId/upgrade-readiness", async (req, reply) => {
+    const { launchId } = req.params as { launchId: string };
+    const launch = deps.db.getLaunch(launchId);
+    if (!launch) return reply.status(404).send({ error: "not found" });
+    if (denyForeign(req, reply, launch)) return;
+    try {
+      const started = fleet.requestUpgradeReadiness(launch);
+      drive(launchId, JSON.parse(launch.spec_json));
+      return { status: "upgrade-readiness-started", ...started };
+    } catch (e) {
+      return reply.status(409).send({ error: String(e instanceof Error ? e.message : e) });
+    }
+  });
+
+  // A halt upgrade stopped on a validator its provider would not update:
+  // copy the upgraded chain data from a sentry, move the validator onto it,
+  // and let the upgrade carry on (FleetService.requestUpgradeRecovery).
+  app.post("/api/fleet/:launchId/upgrade-recovery", async (req, reply) => {
+    const { launchId } = req.params as { launchId: string };
+    const launch = deps.db.getLaunch(launchId);
+    if (!launch) return reply.status(404).send({ error: "not found" });
+    if (denyForeign(req, reply, launch)) return;
+    try {
+      const started = await fleet.requestUpgradeRecovery(launch);
+      drive(launchId, JSON.parse(deps.db.getLaunch(launchId)!.spec_json));
+      return { status: "upgrade-recovery-started", ...started };
+    } catch (e) {
+      return reply.status(409).send({ error: String(e instanceof Error ? e.message : e) });
+    }
+  });
+
   app.get("/api/fleet/:launchId/services-spec", async (req, reply) => {
     const { launchId } = req.params as { launchId: string };
     const q = req.query as { name?: string; domain?: string; streamingDomain?: string; sharing?: string };

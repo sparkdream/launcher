@@ -2,6 +2,18 @@ import { describe, expect, it } from "vitest";
 import { incompatibleReleaseReason } from "../src/fleet-ops.js";
 
 describe("incompatibleReleaseReason", () => {
+  it("names a release older than the chain, from the handshake or from block sync", () => {
+    // 2026-12-09 devnet sentry-1: v1.1.3 over data the v1.1.4 upgrade had migrated
+    for (const logs of [
+      "Error: error during handshake: error on replay: wrong app version 0, upgrade handler is missing for artifact-inscriptions upgrade plan\n",
+      "panic: Failed to process committed block (585901:6058E5F4): wrong app version 0, upgrade handler is missing for artifact-inscriptions upgrade plan\n",
+    ]) {
+      const r = incompatibleReleaseReason(logs)!;
+      expect(r).toContain("older than the chain");
+      expect(r).toContain('"artifact-inscriptions"');
+    }
+  });
+
   it("names a state format change (devnet 2026-09-30)", () => {
     const logs =
       "3:02PM INF starting ABCI with CometBFT\n" +

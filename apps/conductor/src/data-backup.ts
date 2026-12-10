@@ -61,6 +61,10 @@ export interface DataBackupRecord {
    *  halt upgrade, say). A kept copy stays in the bucket until it is deleted
    *  by hand, and is never what a node starts from. */
   kept?: string;
+  /** Size of the data directory when it was copied, in MB: what a restore
+   *  writes back, so its progress can say how far along it is. Not recorded
+   *  before 2026-12-09. */
+  dataMb?: number;
 }
 
 /** Name prefix of a kept copy: the rolling prune on the node lists \`data-*\` only. */
@@ -815,6 +819,9 @@ export interface DataBackupParams {
   /** Taken ahead of this validator's automatic relaunch, for it to restore
    *  (FleetService.freshBackupFirst): once per outage. */
   before?: string;
+  /** Run ahead of the ops started earlier (buildSteps): the copy a stopped
+   *  halt upgrade's validator is then moved from. */
+  ahead?: boolean;
 }
 
 export function dataBackupSteps(opId: number, params: DataBackupParams, spec: LaunchSpec): StepDef[] {
@@ -890,6 +897,14 @@ function uploadStep(p: (s: string) => string, keyOf: KeyOf, opId: number, spec: 
         height = (await heldHeight(ctx, target(ctx))) || height;
         name = newBackupName(ctx.db, ctx.launchId, height, Date.now(), kept ? KEPT_PREFIX : "data");
         const genesisSha = fleetGenesisSha(ctx.dirs.node);
+        const dataMb =
+          Number(
+            (
+              await ctx.services.ssh
+                .exec(target(ctx), `du -sm ${NODE_HOME}/data 2>/dev/null | cut -f1`)
+                .catch(() => ({ stdout: "" }))
+            ).stdout.trim(),
+          ) || 0;
         const record: DataBackupRecord = {
           name,
           height,
@@ -897,6 +912,7 @@ function uploadStep(p: (s: string) => string, keyOf: KeyOf, opId: number, spec: 
           from: key,
           ...(genesisSha ? { genesisSha } : {}),
           ...(kept ? { kept } : {}),
+          ...(dataMb > 0 ? { dataMb } : {}),
         };
         await uploadText(
           ctx,
@@ -982,6 +998,76 @@ export function haltedHoldCommands(height: number): string[] {
     `echo $(( $(date +%s) + ${PRE_UPGRADE_HOLD_SECS} )) > ${HOLD_FILE}`,
     "(sleep 1; kill -TERM 1) >/dev/null 2>&1 &",
   ];
+}
+
+/**
+ * A file in the container's own filesystem, written once a node is held: a
+ * container that no longer has it was re-created since, which under a hold
+ * (no crash, no restart of ours) only a new manifest does.
+ */
+const PRESWAP_MARK = "/tmp/.launcher-preswap";
+
+/**
+ * Stop a node that dies at every boot under the launcher hold, so that its
+ * provider will take a new image for it.
+ *
+ * A deployment with a persistent volume keeps its current container until
+ * that one is healthy, and a node crash-looping on its image never is: the
+ * provider accepts the new manifest and goes on restarting the old
+ * container (seen live 2026-12-09: devnet sentry-1, on v1.1.3 over data the
+ * v1.1.4 upgrade had migrated, took an upgrade to v1.1.4 and pulled v1.1.3
+ * again each time). Held, the entrypoint does not start the node, the
+ * container stays up, and the next manifest replaces it.
+ *
+ * `exec` runs one command on the node, retrying across its boot windows (the
+ * shell answers only between a boot and the crash after it). Safe to call
+ * again on a node already held.
+ */
+export async function holdFailingNode(
+  ctx: StepCtx,
+  key: string,
+  exec: (command: string) => Promise<string>,
+): Promise<void> {
+  const target = () => nodeTarget(ctx, key);
+  const marked = await ctx.services.ssh
+    .exec(target(), `test -f ${PRESWAP_MARK} && echo marked || true`, { quick: true })
+    .then((r) => r.stdout.trim() === "marked")
+    .catch(() => false);
+  if (marked && !(await nodeRunning(ctx, target()))) {
+    await refreshHoldOn(ctx, target());
+    return;
+  }
+  await exec(`echo $(( $(date +%s) + ${HOLD_SECS} )) > ${HOLD_FILE}`);
+  await exec("(sleep 1; kill -TERM 1) >/dev/null 2>&1 &");
+  await waitHeld(ctx, key);
+  await ctx.services.ssh.exec(target(), `touch ${PRESWAP_MARK}`);
+  ctx.log(`${key}: stopped under the launcher hold, so its provider can replace its container`);
+}
+
+/**
+ * Wait for the provider to re-create a held node's container after a new
+ * manifest: true once it answers without the mark holdFailingNode left,
+ * false when it still has it after ten minutes (the provider has not started
+ * the new manifest).
+ */
+export async function awaitRecreatedUnderHold(ctx: StepCtx, key: string): Promise<boolean> {
+  for (let i = 0; i < 120; i++) {
+    await ctx.services.sleep(5000);
+    if (i % 6 === 5) await refreshSshEndpoints(ctx, [componentRow(ctx, key)]).catch(() => undefined);
+    const out = await ctx.services.ssh
+      .exec(nodeTarget(ctx, key), `test -f ${PRESWAP_MARK} && echo old || echo new`, { quick: true })
+      .then((r) => r.stdout.trim())
+      .catch(() => "");
+    if (out === "new") return true;
+    // keep it held while the provider gets to it
+    if (out === "old" && i % 12 === 11) await refreshHoldOn(ctx, nodeTarget(ctx, key)).catch(() => undefined);
+  }
+  return false;
+}
+
+/** Remove the hold without waiting for the node: the caller watches it come up (or fail). */
+export async function dropHold(ctx: StepCtx, key: string): Promise<void> {
+  await ctx.services.ssh.exec(nodeTarget(ctx, key), `rm -f ${HOLD_FILE} ${PRESWAP_MARK}`);
 }
 
 /** Wait for a node restarted under the hold to answer with its node stopped. */
@@ -1359,6 +1445,28 @@ async function giveUpRestore(ctx: StepCtx, target: SshTarget, key: string): Prom
 }
 
 /**
+ * Where a restore into a fresh node is: the megabytes written so far, and
+ * against the size the backup recorded (when it did) a share, a pace and a
+ * time left. The pace is over the whole run, download pauses included.
+ */
+export function restoreProgress(key: string, record: DataBackupRecord, secs: number, mb: number): FleetOpProgress {
+  const total = record.dataMb ?? 0;
+  // du counts disk blocks, so the copy can end a little off the recorded size
+  const done = total > 0 ? Math.min(mb, total) : mb;
+  const of = total > 0 ? ` of ${total.toLocaleString("en-US")}` : "";
+  const rate = secs > 0 ? mb / secs : 0;
+  return {
+    label:
+      `restoring ${key}'s chain data from the backup at height ${record.height}` +
+      (mb > 0 || total > 0 ? ` (${done.toLocaleString("en-US")}${of} MB)` : ""),
+    ...(total > 0 ? { percent: Math.round((done / total) * 1000) / 10 } : {}),
+    ...(total > done && rate > 0 ? { etaSeconds: Math.round((total - done) / rate) } : {}),
+    elapsedSeconds: secs,
+    updatedAt: new Date().toISOString(),
+  };
+}
+
+/**
  * Restore the latest chain-data backup into a node's fresh home before its
  * first boot (relaunch, add-sentry, resize staging). Never fails the step:
  * without a backup, tools or a working bucket, the node syncs from its
@@ -1369,6 +1477,9 @@ export async function restoreChainData(
   spec: LaunchSpec,
   key: string,
   target: SshTarget,
+  /** the op this runs under: the copy is the long part of its configure
+   *  step (20 minutes for 6 GB, seen live), so the op shows how far it is */
+  opId?: number,
 ): Promise<{ restored: boolean; height?: number }> {
   if (!lastDataBackup(ctx.db, ctx.launchId) || !dataBackupStorage(spec, ctx.dirs.secrets)) return { restored: false };
   if (!autoRestoreEnabled(ctx.db, ctx.launchId)) {
@@ -1383,13 +1494,18 @@ export async function restoreChainData(
   try {
     ctx.log(`${key}: restoring the chain-data backup taken at height ${latest.height} (${latest.name})`);
     let last = 0;
+    // shown from the start: the first measure comes with the first poll
+    if (opId) ctx.db.setFleetOpProgress(opId, restoreProgress(key, latest, 0, 0));
     const failure = await runRestore(ctx, spec, key, target, latest, {
       progress: (secs, mb) => {
+        if (opId) ctx.db.setFleetOpProgress(opId, restoreProgress(key, latest, secs, mb));
         if (secs - last >= 120) {
           last = secs;
           ctx.log(`${key}: restoring chain data, ${mb} MB so far (${Math.round(secs / 60)} min)`);
         }
       },
+    }).finally(() => {
+      if (opId) ctx.db.setFleetOpProgress(opId, null);
     });
     if (failure) {
       ctx.log(`${key}: chain-data restore not used, syncing from peers instead: ${failure}`);
